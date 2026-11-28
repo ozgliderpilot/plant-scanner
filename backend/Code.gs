@@ -125,6 +125,9 @@ function getSecret_() {
 }
 
 var PLANT_LIST_FINGERPRINT_KEY_ = 'PLANT_LIST_FINGERPRINT';
+var DEVICE_PLANTS_CACHE_PREFIX_ = 'PLANTS_V1:';
+var DEVICE_PLANTS_CACHE_TTL_SEC_ = 21600; // 6 hours (Apps Script max)
+var DEVICE_PLANTS_CACHE_MAX_CHUNKS_ = 50;
 
 function getCachedPlantListFingerprint_() {
   return PropertiesService.getScriptProperties().getProperty(PLANT_LIST_FINGERPRINT_KEY_);
@@ -135,13 +138,62 @@ function setCachedPlantListFingerprint_(fingerprint) {
 }
 
 /**
+ * Fetch the parsed in-stock device plant list from DocumentCache keyed by `fingerprint`.
+ * Returns null on cache miss, partial eviction, or any error (caller falls back to reading Plants).
+ */
+function getCachedDevicePlants_(fingerprint) {
+  var fp = String(fingerprint || '').trim();
+  if (!fp) return null;
+  try {
+    var cache = CacheService.getDocumentCache();
+    if (!cache) return null;
+    var prefix = DEVICE_PLANTS_CACHE_PREFIX_ + fp + ':';
+    var meta = cache.get(prefix + 'meta');
+    if (meta === null || meta === undefined) return null;
+    var count = Number(meta);
+    if (!isFinite(count) || Math.floor(count) !== count || count < 0 || count > DEVICE_PLANTS_CACHE_MAX_CHUNKS_) {
+      return null;
+    }
+    if (count === 0) return [];
+    var keys = new Array(count);
+    for (var i = 0; i < count; i++) keys[i] = prefix + i;
+    var raw = joinCacheChunks(cache.getAll(keys), prefix, count);
+    if (raw === null) return null;
+    var parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Best-effort write of the parsed in-stock device plant list into DocumentCache keyed by `fingerprint`. */
+function putCachedDevicePlants_(fingerprint, plants) {
+  var fp = String(fingerprint || '').trim();
+  if (!fp || !Array.isArray(plants)) return;
+  try {
+    var cache = CacheService.getDocumentCache();
+    if (!cache) return;
+    var chunks = splitCacheChunks(JSON.stringify(plants), DEVICE_PLANTS_CACHE_CHUNK_LEN);
+    if (chunks.length > DEVICE_PLANTS_CACHE_MAX_CHUNKS_) return;
+    var prefix = DEVICE_PLANTS_CACHE_PREFIX_ + fp + ':';
+    var map = {};
+    map[prefix + 'meta'] = String(chunks.length);
+    for (var i = 0; i < chunks.length; i++) map[prefix + i] = chunks[i];
+    cache.putAll(map, DEVICE_PLANTS_CACHE_TTL_SEC_);
+  } catch (e) {
+    // Best-effort only: cache errors must never fail sync.
+  }
+}
+
+/**
  * Read only the wanted columns of `sheet` across `[startRow .. startRow+numRows-1]`, coalesced
  * into contiguous column spans so device syncs skip heavy Access-only columns (Description,
- * Cultivation Notes, etc.). Row alignment matches the sheet 1-to-1.
+ * Cultivation Notes, etc.). Optional `maxGap` bridges tiny gaps to cut Sheets RPCs.
+ * Row alignment matches the sheet 1-to-1.
  */
-function readSheetColumns_(sheet, startRow, numRows, fullHeader, wantedLowerNames) {
+function readSheetColumns_(sheet, startRow, numRows, fullHeader, wantedLowerNames, maxGap) {
   if (!sheet || numRows < 1 || !fullHeader || !fullHeader.length) return [];
-  var spans = selectColumnSpans(fullHeader, wantedLowerNames);
+  var spans = selectColumnSpans(fullHeader, wantedLowerNames, maxGap);
   if (!spans.length) return [];
   var selectedCols = 0;
   for (var s = 0; s < spans.length; s++) selectedCols += spans[s].width;
@@ -164,7 +216,8 @@ function readSheetColumns_(sheet, startRow, numRows, fullHeader, wantedLowerName
 }
 
 /**
- * Read the Plants sheet (header + all rows) projected to `DEVICE_PLANT_COLUMNS` only.
+ * Read the Plants sheet (header + all rows) projected to `DEVICE_PLANT_COLUMNS` only
+ * (bridging 1-column gaps like Family to cut Sheets RPCs while skipping Description/Cultivation Notes).
  * Preserves 0-based `rowIndex` alignment with the live sheet for `predictStockUpdates`.
  */
 function readDevicePlantValues_(sheet) {
@@ -173,11 +226,11 @@ function readDevicePlantValues_(sheet) {
   var lastCol = sheet.getLastColumn();
   if (lastCol < 1) return [];
   var header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
-  var projected = readSheetColumns_(sheet, 1, lastRow, header, DEVICE_PLANT_COLUMNS);
+  var projected = readSheetColumns_(sheet, 1, lastRow, header, DEVICE_PLANT_COLUMNS, 1);
   return projected.length ? projected : [header];
 }
 
-/** Recompute and store the plant-list fingerprint from the current Plants sheet (in-stock only). */
+/** Recompute and store the plant-list fingerprint + cache from the current Plants sheet (in-stock only). */
 function refreshPlantListFingerprint_() {
   var sheet = SpreadsheetApp.getActive().getSheetByName('Plants');
   if (!sheet) {
@@ -187,6 +240,7 @@ function refreshPlantListFingerprint_() {
   var plants = parseDevicePlants(readDevicePlantValues_(sheet));
   var fp = computePlantListFingerprint(plants);
   setCachedPlantListFingerprint_(fp);
+  putCachedDevicePlants_(fp, plants);
   return fp;
 }
 
@@ -213,10 +267,12 @@ function handlePlantListSync_(body) {
     var hasCulls = !!(body && body.culls);
     var hasLabels = !!(body && body.printLabels);
     var hasRepots = !!(body && body.repots);
-    var hasAnyQueue = hasSales || hasCulls || hasLabels || hasRepots;
+    var hasStockQueue = hasSales || hasCulls || hasRepots;
+    var hasAnyQueue = hasStockQueue || hasLabels;
     var cached = getCachedPlantListFingerprint_();
+    var fpMatches = plantListFingerprintMatches(body && body.plantListFingerprint, cached);
 
-    if (!hasAnyQueue && plantListFingerprintMatches(body && body.plantListFingerprint, cached)) {
+    if (!hasAnyQueue && fpMatches) {
       return json_({
         ok: true,
         unchanged: true,
@@ -224,10 +280,19 @@ function handlePlantListSync_(body) {
       });
     }
 
-    var state = {
-      cachedFingerprint: cached,
-      plantsValues: readDevicePlantValues_(SpreadsheetApp.getActive().getSheetByName('Plants')),
-    };
+    var state = { cachedFingerprint: cached };
+    if (hasStockQueue) {
+      state.plantsValues = readDevicePlantValues_(SpreadsheetApp.getActive().getSheetByName('Plants'));
+    } else if (!fpMatches) {
+      // No stock-mutating queue: try DocumentCache first before scanning the full Plants sheet.
+      var cachedPlants = getCachedDevicePlants_(cached);
+      if (cachedPlants !== null) {
+        state.cachedPlants = cachedPlants;
+      } else {
+        state.plantsValues = readDevicePlantValues_(SpreadsheetApp.getActive().getSheetByName('Plants'));
+      }
+    }
+    // Else: printLabels-only with matching fingerprint — skip reading Plants completely.
     if (hasSales) state.salesValues = sheetValues_('Sales');
     if (hasCulls) state.cullsValues = sheetValues_('Culls');
     if (hasLabels) state.printLabelsValues = sheetValues_('PrintQueue');
@@ -238,6 +303,9 @@ function handlePlantListSync_(body) {
     applyPlantListSyncStock_(plan.stockUpdates);
     if (plan.cacheFingerprint) {
       setCachedPlantListFingerprint_(plan.cacheFingerprint);
+      if (plan.cachePlants) {
+        putCachedDevicePlants_(plan.cacheFingerprint, plan.cachePlants);
+      }
     }
 
     var prefix = body.devicePrefix;
@@ -348,12 +416,25 @@ function handleGetPlants_(body) {
       });
     }
 
+    var cachedPlants = getCachedDevicePlants_(cached);
+    if (cachedPlants !== null && cached) {
+      recordSync_('Plant list to device', 'Sheet → device', cachedPlants.length + ' plants', body.devicePrefix);
+      return json_({
+        ok: true,
+        plants: cachedPlants,
+        count: cachedPlants.length,
+        plantListFingerprint: String(cached).trim(),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
     var sheet = SpreadsheetApp.getActive().getSheetByName('Plants');
     if (!sheet) return json_({ ok: false, error: 'No "Plants" sheet found' });
     var values = readDevicePlantValues_(sheet);
     var plants = parseDevicePlants(values);
     var fingerprint = computePlantListFingerprint(plants);
     setCachedPlantListFingerprint_(fingerprint);
+    putCachedDevicePlants_(fingerprint, plants);
     recordSync_('Plant list to device', 'Sheet → device', plants.length + ' plants', body.devicePrefix);
     return json_({
       ok: true,
@@ -384,8 +465,10 @@ function handleReplacePlants_(body) {
     if (plan.rows.length > 0) forceTextColumn_(sheet, 2, plan.rows.length, accCol);
     sheet.getRange(1, 1, out.length, plan.header.length).setValues(out);
 
-    var fingerprint = computePlantListFingerprint(parseDevicePlants(out));
+    var devicePlants = parseDevicePlants(out);
+    var fingerprint = computePlantListFingerprint(devicePlants);
     setCachedPlantListFingerprint_(fingerprint);
+    putCachedDevicePlants_(fingerprint, devicePlants);
 
     recordSync_('Plants from Access', 'Access → Sheet', plan.rows.length + ' plants', '');
     return json_({ ok: true, written: plan.rows.length });
@@ -436,13 +519,16 @@ function handleSyncPlantsChunk_(body) {
       sheet.clearContents();
       if (merged.rows.length > 0) forceTextColumn_(sheet, 2, merged.rows.length, accCol);
       sheet.getRange(1, 1, out.length, merged.header.length).setValues(out);
-      setCachedPlantListFingerprint_(computePlantListFingerprint(parseDevicePlants(out)));
+      var rebuiltPlants = parseDevicePlants(out);
+      var rebuiltFp = computePlantListFingerprint(rebuiltPlants);
+      setCachedPlantListFingerprint_(rebuiltFp);
+      putCachedDevicePlants_(rebuiltFp, rebuiltPlants);
     } else {
       var startRow = plan.startIndex + 2;
       var cachedFp = getCachedPlantListFingerprint_();
       var oldHadStock = false;
       if (plan.deleteCount > 0 && cachedFp) {
-        var stockSpans = selectColumnSpans(existingHeader, STOCK_COUNT_COLUMNS);
+        var stockSpans = selectColumnSpans(existingHeader, STOCK_COUNT_COLUMNS, 2);
         if (stockSpans.length) {
           var stockHeader = [];
           for (var si = 0; si < stockSpans.length; si++) {
@@ -451,7 +537,7 @@ function handleSyncPlantsChunk_(body) {
             }
           }
           var oldStockBlock = readSheetColumns_(
-            sheet, startRow, plan.deleteCount, existingHeader, STOCK_COUNT_COLUMNS,
+            sheet, startRow, plan.deleteCount, existingHeader, STOCK_COUNT_COLUMNS, 2,
           );
           oldHadStock = rowsHaveInStock(stockHeader, oldStockBlock);
         } else {

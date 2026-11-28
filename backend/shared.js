@@ -348,11 +348,13 @@ function rowsHaveInStock(header, rows) {
 
 /**
  * Given a full header row and a list of wanted column names (case-insensitive), return contiguous
- * 0-based column spans `{ startCol, width }`. Used by Apps Script to read only the lightweight
- * columns needed for device sync instead of pulling all 43 Access columns (e.g. Description).
+ * 0-based column spans `{ startCol, width }`. Optional `maxGap` (default 0) bridges up to `maxGap`
+ * unwanted columns between two wanted columns to reduce Apps Script `getRange()` RPCs without
+ * pulling distant heavy columns like Description or Cultivation Notes.
  */
-function selectColumnSpans(header, wantedLowerNames) {
+function selectColumnSpans(header, wantedLowerNames, maxGap) {
   if (!header || !header.length || !wantedLowerNames || !wantedLowerNames.length) return [];
+  var gap = (typeof maxGap === 'number' && maxGap > 0) ? Math.floor(maxGap) : 0;
   var wanted = Object.create(null);
   for (var w = 0; w < wantedLowerNames.length; w++) {
     wanted[String(wantedLowerNames[w]).trim().toLowerCase()] = true;
@@ -365,18 +367,51 @@ function selectColumnSpans(header, wantedLowerNames) {
   if (!indices.length) return [];
   var spans = [];
   var start = indices[0];
-  var width = 1;
+  var end = indices[0];
   for (var i = 1; i < indices.length; i++) {
-    if (indices[i] === start + width) {
-      width++;
+    if (indices[i] - end - 1 <= gap) {
+      end = indices[i];
     } else {
-      spans.push({ startCol: start, width: width });
+      spans.push({ startCol: start, width: end - start + 1 });
       start = indices[i];
-      width = 1;
+      end = indices[i];
     }
   }
-  spans.push({ startCol: start, width: width });
+  spans.push({ startCol: start, width: end - start + 1 });
   return spans;
+}
+
+/** Max characters per CacheService entry (GAS hard limit is 100 KB UTF-8). */
+var DEVICE_PLANTS_CACHE_CHUNK_LEN = 80000;
+
+/** Split a serialized JSON string into fixed-size chunks for Apps Script CacheService. */
+function splitCacheChunks(str, maxChunkLen) {
+  var s = String(str === undefined || str === null ? '' : str);
+  var size = (typeof maxChunkLen === 'number' && maxChunkLen > 0)
+    ? Math.floor(maxChunkLen)
+    : DEVICE_PLANTS_CACHE_CHUNK_LEN;
+  if (!s.length) return [];
+  var out = [];
+  for (var i = 0; i < s.length; i += size) {
+    out.push(s.slice(i, i + size));
+  }
+  return out;
+}
+
+/**
+ * Reassemble `count` cache chunks from `map` (`prefix + '0' .. prefix + (count-1)`).
+ * Returns null if any chunk is missing (partial eviction → fall back to sheet read).
+ */
+function joinCacheChunks(map, prefix, count) {
+  if (!map || typeof count !== 'number' || count < 0) return null;
+  if (count === 0) return '';
+  var parts = new Array(count);
+  for (var i = 0; i < count; i++) {
+    var v = map[prefix + i];
+    if (typeof v !== 'string') return null;
+    parts[i] = v;
+  }
+  return parts.join('');
 }
 
 /**
@@ -1512,22 +1547,31 @@ function planPlantListSync(body, state) {
   var cached = String(state.cachedFingerprint == null ? '' : state.cachedFingerprint).trim();
   var plants = null;
   var fingerprint = cached;
-  var recomputed = plantsMutated || !plantListFingerprintMatches(body.plantListFingerprint, cached);
-  if (recomputed) {
-    plants = parseDevicePlants(plantsValues);
-    fingerprint = computePlantListFingerprint(plants);
-  }
+  var useCachedPlants = !plantsMutated && cached !== '' && Array.isArray(state.cachedPlants);
+  var matchesCached = !plantsMutated && plantListFingerprintMatches(body.plantListFingerprint, cached);
+  var recomputed = false;
 
-  response.plantListFingerprint = fingerprint;
-  if (plantListFingerprintMatches(body.plantListFingerprint, fingerprint)) {
+  if (matchesCached) {
+    response.plantListFingerprint = cached;
     response.unchanged = true;
-  } else {
-    if (!plants) plants = parseDevicePlants(plantsValues);
-    if (!recomputed) fingerprint = computePlantListFingerprint(plants);
+  } else if (useCachedPlants) {
+    plants = state.cachedPlants;
     response.unchanged = false;
-    response.plantListFingerprint = fingerprint;
+    response.plantListFingerprint = cached;
     response.plants = plants;
     response.count = plants.length;
+  } else {
+    recomputed = true;
+    plants = parseDevicePlants(plantsValues);
+    fingerprint = computePlantListFingerprint(plants);
+    response.plantListFingerprint = fingerprint;
+    if (plantListFingerprintMatches(body.plantListFingerprint, fingerprint)) {
+      response.unchanged = true;
+    } else {
+      response.unchanged = false;
+      response.plants = plants;
+      response.count = plants.length;
+    }
   }
 
   return {
@@ -1536,6 +1580,7 @@ function planPlantListSync(body, state) {
     stockUpdates: stockUpdates,
     stampPlantList: !response.unchanged,
     cacheFingerprint: recomputed ? fingerprint : null,
+    cachePlants: recomputed ? plants : null,
   };
 }
 
@@ -1546,6 +1591,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pickPlantEnrichment, PLANT_ENRICHMENT_FIELDS, parsePlants, parseDevicePlants,
     hasStockColumns, isPlantInStock, rowsHaveInStock,
     DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
+    DEVICE_PLANTS_CACHE_CHUNK_LEN, splitCacheChunks, joinCacheChunks,
     parseNumericAccession, inAcRange, planPlantChunkSync, mergePlantChunkFull,
     filterNewRows, planPlantReplace,
     accessionColIndex, headerColIndex, salesColIndex, salesRowKey,

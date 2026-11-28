@@ -3,7 +3,8 @@ const assert = require('node:assert');
 const {
   isAuthorized, isDeviceBoundAction, planDeviceAuthorization,
   emptyToNull, parsePlants, parseDevicePlants, hasStockColumns, isPlantInStock, rowsHaveInStock,
-  DEVICE_PLANT_COLUMNS, selectColumnSpans,
+  DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
+  splitCacheChunks, joinCacheChunks,
   planPlantChunkSync, mergePlantChunkFull,
   composePlantName, filterNewRows, planPlantReplace,
   accessionColIndex, selectPendingSales, resolveSalesMarks, ensureSyncStatusColumn,
@@ -1587,6 +1588,74 @@ test('selectColumnSpans projects the 43-col Access header to lightweight device 
     { startCol: 22, width: 2 },
     { startCol: 28, width: 1 },
   ]);
+
+  // maxGap=1 bridges Family (1 col) into 4 spans while still skipping Description/Cultivation Notes
+  const bridged = selectColumnSpans(accessHeader, DEVICE_PLANT_COLUMNS, 1);
+  assert.deepStrictEqual(bridged, [
+    { startCol: 0, width: 1 },
+    { startCol: 9, width: 7 },
+    { startCol: 18, width: 6 },
+    { startCol: 28, width: 1 },
+  ]);
+  const bridgedCols = [];
+  bridged.forEach((sp) => {
+    for (let i = 0; i < sp.width; i++) bridgedCols.push(accessHeader[sp.startCol + i]);
+  });
+  assert.strictEqual(bridgedCols.includes('Description'), false);
+  assert.strictEqual(bridgedCols.includes('Cultivation Notes'), false);
+
+  // maxGap=2 merges all 4 stock count columns into 1 contiguous span (PotsInNursery..StockInNursery)
+  assert.deepStrictEqual(selectColumnSpans(accessHeader, STOCK_COUNT_COLUMNS, 2), [
+    { startCol: 9, width: 7 },
+  ]);
+});
+
+test('splitCacheChunks and joinCacheChunks round-trip and reject partial eviction', () => {
+  const chunks = splitCacheChunks('abcdefghij', 4);
+  assert.deepStrictEqual(chunks, ['abcd', 'efgh', 'ij']);
+  const map = { 'k:0': 'abcd', 'k:1': 'efgh', 'k:2': 'ij' };
+  assert.strictEqual(joinCacheChunks(map, 'k:', 3), 'abcdefghij');
+  assert.strictEqual(joinCacheChunks({ 'k:0': 'abcd', 'k:2': 'ij' }, 'k:', 3), null);
+  assert.deepStrictEqual(splitCacheChunks('', 4), []);
+  assert.strictEqual(joinCacheChunks({}, 'k:', 0), '');
+});
+
+test('planPlantListSync uses cachedPlants and skips Plants read on labels-only matching sync', () => {
+  const plants = plantsForSync();
+  const parsed = parseDevicePlants(plants);
+  const fp = computePlantListFingerprint(parsed);
+
+  // printLabels-only + matching fingerprint needs no plantsValues at all
+  const labelsOnly = planPlantListSync(
+    { plantListFingerprint: fp, printLabels: { rows: [labelSyncRow('07-4')] } },
+    { cachedFingerprint: fp },
+  );
+  assert.strictEqual(labelsOnly.response.ok, true);
+  assert.deepStrictEqual(labelsOnly.response.printLabels, { appended: 1, skipped: 0 });
+  assert.strictEqual(labelsOnly.response.unchanged, true);
+  assert.strictEqual(labelsOnly.cacheFingerprint, null);
+  assert.strictEqual(labelsOnly.cachePlants, null);
+
+  // Stale/omitted fingerprint with cachedPlants serves directly from cache (no plantsValues)
+  const cacheHit = planPlantListSync(
+    { plantListFingerprint: 'old-fp' },
+    { cachedFingerprint: fp, cachedPlants: parsed },
+  );
+  assert.strictEqual(cacheHit.response.unchanged, false);
+  assert.strictEqual(cacheHit.response.plantListFingerprint, fp);
+  assert.deepStrictEqual(cacheHit.response.plants, parsed);
+  assert.strictEqual(cacheHit.stampPlantList, true);
+  assert.strictEqual(cacheHit.cacheFingerprint, null);
+
+  // Stock-mutating sale recomputes and returns cachePlants to warm DocumentCache
+  const sale = planPlantListSync(
+    { plantListFingerprint: fp, sales: { rows: [salesSyncRow('07-5', '31011', 1)] } },
+    { plantsValues: plants, cachedFingerprint: fp, cachedPlants: parsed },
+  );
+  assert.strictEqual(sale.response.unchanged, false);
+  assert.ok(sale.cacheFingerprint && sale.cacheFingerprint !== fp);
+  assert.ok(Array.isArray(sale.cachePlants));
+  assert.strictEqual(sale.cachePlants[0].potsInNursery, 9);
 });
 
 test('planPlantListSync omits zero-stock rows from Plants and drops rows sold down to zero', () => {

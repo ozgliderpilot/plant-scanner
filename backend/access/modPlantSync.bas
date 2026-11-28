@@ -101,10 +101,12 @@ Private Const PLANT_BUCKET_SIZE  As Long = 500
 Private Const BUCKET_HASH_TABLE  As String = "tblPlantBucketHashes"
 
 ' ---- HTTP timeouts (ms): resolve, connect, send, receive -------------------
+' Keep resolve/connect short (5s) so an offline PC fails fast, while receive (45s) outlasts
+' Apps Script's 30s document lock if another device is mid-sync.
 Private Const T_RESOLVE As Long = 5000
 Private Const T_CONNECT As Long = 5000
 Private Const T_SEND    As Long = 10000
-Private Const T_RECEIVE As Long = 20000
+Private Const T_RECEIVE As Long = 45000
 
 Private mPushing As Boolean   ' re-entrancy guard
 
@@ -1791,7 +1793,7 @@ Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
                               ByRef bucketsSynced As Long, ByRef plantsSynced As Long, _
                               ByRef aborted As Boolean)
     Dim db As DAO.Database, rs As DAO.Recordset
-    Dim flds() As DAO.Field, fldTypes() As Integer
+    Dim fldTypes() As Integer
     Dim cols() As String, rawCells() As String
     Dim headerJson As String, headerKey As String
     Dim savedHashes As Collection, savedIds As Collection, seenBuckets As Collection
@@ -1800,6 +1802,7 @@ Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
     Dim bufCount As Long, bufCap As Long
     Dim curBucket As Long, hasBucket As Boolean, rowBucket As Long
     Dim acVal As Variant
+    Dim chunk As Variant, r As Long, gotRows As Long
     Dim samplePrinted As Boolean
 
     totalPlants = 0
@@ -1816,16 +1819,14 @@ Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
 
     Set rs = db.OpenRecordset(QUERY_NAME, dbOpenSnapshot)
     n = rs.Fields.Count
-    ReDim flds(0 To n - 1)
     ReDim fldTypes(0 To n - 1)
     ReDim cols(0 To n - 1)
     ReDim rawCells(0 To n - 1)
     accCol = 0
     For i = 0 To n - 1
-        Set flds(i) = rs.Fields(i)
-        fldTypes(i) = flds(i).Type
-        cols(i) = """" & JsonEscape(flds(i).Name) & """"
-        If LCase$(Trim$(flds(i).Name)) = "ac number" Then accCol = i
+        fldTypes(i) = rs.Fields(i).Type
+        cols(i) = """" & JsonEscape(rs.Fields(i).Name) & """"
+        If LCase$(Trim$(rs.Fields(i).Name)) = "ac number" Then accCol = i
     Next i
     headerJson = "[" & Join(cols, ",") & "]"
     headerKey = Join(cols, Chr$(31))
@@ -1836,41 +1837,48 @@ Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
     bufCount = 0
     hasBucket = False
 
+    ' Bulk-fetch 500 rows per DAO call via GetRows (2D array: col, row) to avoid ~1.3M per-cell
+    ' COM property lookups when scanning the full catalogue.
     Do While Not rs.EOF
-        acVal = flds(accCol).Value
-        If IsNumeric(acVal) Then
-            rowBucket = CLng(Int(CDbl(acVal) / CDbl(PLANT_BUCKET_SIZE)))
-            If hasBucket And rowBucket <> curBucket Then
-                totalBuckets = totalBuckets + 1
-                seenBuckets.Add True, CStr(curBucket)
-                If Not FlushPlantBucket_(db, url, secret, dryRun, curBucket, _
-                    buf, hashLines, bufCount, n, fldTypes, headerKey, headerJson, _
-                    savedHashes, bucketsSynced, plantsSynced, samplePrinted) Then
-                    aborted = True
-                    Exit Do
+        chunk = rs.GetRows(500)
+        If Not IsArray(chunk) Then Exit Do
+        gotRows = UBound(chunk, 2) + 1
+        For r = 0 To gotRows - 1
+            acVal = chunk(accCol, r)
+            If IsNumeric(acVal) Then
+                rowBucket = CLng(Int(CDbl(acVal) / CDbl(PLANT_BUCKET_SIZE)))
+                If hasBucket And rowBucket <> curBucket Then
+                    totalBuckets = totalBuckets + 1
+                    seenBuckets.Add True, CStr(curBucket)
+                    If Not FlushPlantBucket_(db, url, secret, dryRun, curBucket, _
+                        buf, hashLines, bufCount, n, fldTypes, headerKey, headerJson, _
+                        savedHashes, bucketsSynced, plantsSynced, samplePrinted) Then
+                        aborted = True
+                        Exit For
+                    End If
+                    bufCount = 0
                 End If
-                bufCount = 0
-            End If
-            curBucket = rowBucket
-            hasBucket = True
+                curBucket = rowBucket
+                hasBucket = True
 
-            If bufCount >= bufCap Then
-                bufCap = bufCap * 2
-                ReDim Preserve buf(0 To bufCap - 1)
-                ReDim Preserve hashLines(0 To bufCap - 1)
-            End If
+                If bufCount >= bufCap Then
+                    bufCap = bufCap * 2
+                    ReDim Preserve buf(0 To bufCap - 1)
+                    ReDim Preserve hashLines(0 To bufCap - 1)
+                End If
 
-            ReDim rowVals(0 To n - 1)
-            For i = 0 To n - 1
-                rowVals(i) = flds(i).Value
-                rawCells(i) = HashFieldValue_(rowVals(i), fldTypes(i))
-            Next i
-            buf(bufCount) = rowVals
-            hashLines(bufCount) = Join(rawCells, Chr$(31))
-            bufCount = bufCount + 1
-            totalPlants = totalPlants + 1
-        End If
-        rs.MoveNext
+                ReDim rowVals(0 To n - 1)
+                For i = 0 To n - 1
+                    rowVals(i) = chunk(i, r)
+                    rawCells(i) = HashFieldValue_(rowVals(i), fldTypes(i))
+                Next i
+                buf(bufCount) = rowVals
+                hashLines(bufCount) = Join(rawCells, Chr$(31))
+                bufCount = bufCount + 1
+                totalPlants = totalPlants + 1
+            End If
+        Next r
+        If aborted Then Exit Do
     Loop
 
     rs.Close
