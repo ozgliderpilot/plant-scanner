@@ -15,27 +15,33 @@ Option Explicit
 '       LabelsLastPrinted), ledgered by queue_id.
 '    1d. Repots-in (reverse sync): Pending Repots rows -> absolute Batches stock
 '       counts (T/P/M/Stock) + three *ForSale flags, ledgered by repot_id.
-'    2. Plant push ("replacePlants"): full-mirror rewrite of the "Plants" sheet
-'       from the in-stock plant view (qryPlantsExport).
+'    2. Plant push ("syncPlantsChunk"): chunked, diff-only sync of ALL plants
+'       (both in-stock and zero-stock) from qryPlantsExport into the "Plants"
+'       sheet, sliced into fixed 500-accession buckets ([fromAc, toAc)).
+'       Only buckets whose local hash changed since the last successful upload
+'       (stored in tblPlantBucketHashes) are uploaded. Phones still receive only
+'       in-stock plants because Apps Script filters stock > 0 on device syncs.
 '  Reverse-sync phases run FIRST so the same run's push already reflects the freshly
 '  updated stock (a just-sold-out or just-repotted accession is correct on the Sheet now).
 '
 '  Wiring (see docs/deploy/access.md):
-'    * On an always-open form (e.g. the switchboard):
-'        - Timer Interval = 600000  (10 minutes)
-'        - Form_Timer:        modPlantSync.SyncPlants
-'    * "Sync now" button On Click:  modPlantSync.SyncPlants True, True
+'    * On launch (switchboard Form_Load / AutoExec):  modPlantSync.SyncPlants
+'    * "Sync now" button On Click:                    modPlantSync.SyncPlants True, True
+'    * Admin full re-upload (Immediate window):       modPlantSync.ForceSyncAllPlants
 '
 '  Design (mirrors the Android app):
-'    * Re-entrancy guard (mPushing) so a slow POST can't overlap the next tick
+'    * Re-entrancy guard (mPushing) so a slow POST can't overlap another call
 '      -- the Access analog of the app's cloudMutex serializing cloud ops. Both
 '      phases share the one guard so two runs can't deduct the same rows at once.
-'    * Timer path swallows all errors (no popups); the manual button can show
-'      them (showErrors:=True).
-'    * Cheap change-detection (PLANT PUSH ONLY): hash the EXACT payload and skip
-'      the POST when it matches the last SUCCESSFUL push (stored via SaveSetting).
-'      The hash is updated ONLY on a confirmed ok response, so a failed push
-'      retries on the next tick. Sales-in is NOT hash-gated -- it runs every tick.
+'    * Silent launch path swallows all errors (no popups); the manual button can
+'      show them (showErrors:=True).
+'    * Per-bucket change detection (PLANT PUSH ONLY): each 500-accession bucket
+'      is hashed directly from raw field values (no JSON build/escape unless the
+'      hash changed) and compared against tblPlantBucketHashes. Each bucket's
+'      hash is saved ONLY on a confirmed ok response, and a failed POST aborts
+'      the rest of the batch immediately so the next launch resumes cleanly.
+'      Reverse sync (sales/culls/print/repots) is NOT hash-gated -- it runs
+'      every time.
 '
 '  Idempotency for sales-in -- the "never double-deduct" mechanism:
 '    The decrement against the live Access DB is local and irreversible, so the
@@ -86,13 +92,13 @@ Private Const REPOT_LEDGER_NAME As String = "tblAppliedRepots"
 
 ' The export query is (re)created automatically on first run if missing (see EnsureQueryDef_), so the
 ' nursery PC needs no manual query setup. This SELECT is the single source of truth for the export
-' columns (Batches + Species joined on [Id No], in-stock only).
-Private Const PLANTS_SQL As String = "SELECT b.[Ac Number], b.[Id No], b.[Source], b.[Material Type], b.[Date of Sowing/Cutting], b.[Date Potted], b.[LabelsLastPrinted], b.[NoLastPrinted], b.[NoPrinted], b.[PotsInNursery], b.[TubesInNursery], b.[PotsForSale], b.[TubesForSale], b.[MiscInNursery], b.[MiscForSale], b.[StockInNursery], b.[RBGSourced], b.[CBD], s.[Genus], s.[Species], s.[Cultivar], s.[Family], s.[Plant Type], s.[Common Name], s.[Origin], s.[Description], s.[Cultivation Notes], s.[Flowers In], s.[Sun/Shade], s.[Coast Tolerant], s.[Drought Tolerant], s.[Frost Tender], s.[Wet/Dry], s.[Soil Type], s.[Weed Potential], s.[Australian/Exotic], s.[WidthLower], s.[HeightLower], s.[WidthUpper], s.[HeightUpper], s.[Photo], s.[Flower Colour], s.[PotSuitable] FROM Batches AS b LEFT JOIN Species AS s ON b.[Id No] = s.[Id No] WHERE Nz(b.[PotsInNursery],0)+Nz(b.[TubesInNursery],0)+Nz(b.[MiscInNursery],0)+Nz(b.[StockInNursery],0)>0 ORDER BY b.[Ac Number];"
+' columns (Batches + Species joined on [Id No], ALL stock levels: both in-stock and zero-stock).
+Private Const PLANTS_SQL As String = "SELECT b.[Ac Number], b.[Id No], b.[Source], b.[Material Type], b.[Date of Sowing/Cutting], b.[Date Potted], b.[LabelsLastPrinted], b.[NoLastPrinted], b.[NoPrinted], b.[PotsInNursery], b.[TubesInNursery], b.[PotsForSale], b.[TubesForSale], b.[MiscInNursery], b.[MiscForSale], b.[StockInNursery], b.[RBGSourced], b.[CBD], s.[Genus], s.[Species], s.[Cultivar], s.[Family], s.[Plant Type], s.[Common Name], s.[Origin], s.[Description], s.[Cultivation Notes], s.[Flowers In], s.[Sun/Shade], s.[Coast Tolerant], s.[Drought Tolerant], s.[Frost Tender], s.[Wet/Dry], s.[Soil Type], s.[Weed Potential], s.[Australian/Exotic], s.[WidthLower], s.[HeightLower], s.[WidthUpper], s.[HeightUpper], s.[Photo], s.[Flower Colour], s.[PotSuitable] FROM Batches AS b LEFT JOIN Species AS s ON b.[Id No] = s.[Id No] WHERE b.[Ac Number] IS NOT NULL ORDER BY b.[Ac Number];"
 
-' ---- SaveSetting bucket for the last-pushed payload hash --------------------
-Private Const REG_APP     As String = "GFRBG"
-Private Const REG_SECTION As String = "PlantSync"
-Private Const REG_KEY     As String = "LastHash"
+' ---- Chunked plant-sync settings (fixed numeric Ac Number buckets) ----------
+' Each bucket covers [bucket_id * 500, (bucket_id + 1) * 500), capping each HTTP POST at <= 500 rows.
+Private Const PLANT_BUCKET_SIZE  As Long = 500
+Private Const BUCKET_HASH_TABLE  As String = "tblPlantBucketHashes"
 
 ' ---- HTTP timeouts (ms): resolve, connect, send, receive -------------------
 Private Const T_RESOLVE As Long = 5000
@@ -102,9 +108,12 @@ Private Const T_RECEIVE As Long = 20000
 
 Private mPushing As Boolean   ' re-entrancy guard
 
-' Public entry point.
-'   force:=True       ignores the "unchanged hash" skip (force a push).
-'   showErrors:=True  surfaces message boxes (use on the manual button, NOT the timer).
+' Public entry point (wired on launch and on the "Sync now" button).
+'   force:=True       kept for backward compatibility with existing "Sync now" buttons
+'                     (modPlantSync.SyncPlants True, True). Plant buckets stay hash-gated so
+'                     clicking "Sync now" only uploads changed buckets; use ForceSyncAllPlants
+'                     for an admin full re-upload of every bucket.
+'   showErrors:=True  surfaces message boxes (use on the manual button, NOT silent launch).
 Public Sub SyncPlants(Optional ByVal force As Boolean = False, _
                       Optional ByVal showErrors As Boolean = False)
     ' Sync is enabled only on a machine that has BOTH environment variables set (the nursery PC).
@@ -119,15 +128,15 @@ Public Sub SyncPlants(Optional ByVal force As Boolean = False, _
         Exit Sub
     End If
 
-    If mPushing Then Exit Sub          ' a previous push is still running
+    If mPushing Then Exit Sub          ' a previous sync is still running
     mPushing = True
     On Error GoTo Done
 
-    ' ---- Phase 1: sales-in (reverse sync), BEFORE the plant push -----------------------------------
-    ' Pull "Pending" Sales rows from the Sheet and decrement Batches stock, then mark them "Synced".
-    ' Runs every tick (not hash-gated). It is self-healing -- a network/parse hiccup just retries next
-    ' run and the ledger blocks any double-deduct -- so we never let a sales-in failure abort the plant
-    ' push: swallow its errors here, then restore the push's handler.
+    ' ---- Phase 1: reverse sync, BEFORE the plant push ----------------------------------------------
+    ' Pull "Pending" Sales/Culls/PrintQueue/Repots rows from the Sheet and apply to Access, then mark
+    ' them "Synced". Runs every call (not hash-gated). Self-healing -- a network/parse hiccup just
+    ' retries next run and local ledgers block any double-apply -- so we never let a Phase 1 failure
+    ' abort the plant push: swallow its errors here, then restore the push's handler.
     On Error Resume Next
     ApplyPendingSales_ url, secret
     ApplyPendingCulls_ url, secret
@@ -135,59 +144,67 @@ Public Sub SyncPlants(Optional ByVal force As Boolean = False, _
     ApplyPendingRepots_ url, secret
     On Error GoTo Done
 
-    ' ---- Phase 2: plant push (full-mirror replacePlants) -------------------------------------------
-    Dim headerJson As String, rowsJson As String, payload As String
-    Dim hash As String, lastHash As String
-    Dim rowCount As Long
+    ' ---- Phase 2: plant push (chunked, diff-only syncPlantsChunk across ALL plants) ----------------
+    Dim totalPlants As Long, totalBuckets As Long
+    Dim bucketsSynced As Long, plantsSynced As Long
+    Dim aborted As Boolean
 
-    rowCount = BuildPayloadParts(headerJson, rowsJson)   ' reads qryPlantsExport
-    payload = "{""action"":""replacePlants""," & _
-              """secret"":""" & JsonEscape(secret) & """," & _
-              """header"":" & headerJson & "," & _
-              """rows"":" & rowsJson & "}"
+    SyncPlantBuckets_ url, secret, False, totalPlants, totalBuckets, bucketsSynced, plantsSynced, aborted
 
-    hash = HashString(payload)
-    lastHash = GetSetting(REG_APP, REG_SECTION, REG_KEY, "")
-
-    If (Not force) And (hash = lastHash) Then
-        ' Nothing changed since the last successful sync -> skip the cloud call.
-        If showErrors Then MsgBox "Already up to date - nothing to sync.", vbInformation, "Plant sync"
-        GoTo Done
-    End If
-
-    If PostJson(url, payload) Then
-        SaveSetting REG_APP, REG_SECTION, REG_KEY, hash   ' persist on success only
-        If showErrors Then MsgBox "Synced " & rowCount & " plants.", vbInformation, "Plant sync"
+    If aborted Then
+        If showErrors Then MsgBox "Sync stopped after " & bucketsSynced & " bucket(s) (" & _
+            plantsSynced & " plants) - will resume on the next sync.", vbExclamation, "Plant sync"
+    ElseIf bucketsSynced = 0 Then
+        If showErrors Then MsgBox "Already up to date (" & totalPlants & " plants across " & _
+            totalBuckets & " buckets).", vbInformation, "Plant sync"
     Else
-        If showErrors Then MsgBox "Sync failed - will retry on the next tick.", vbExclamation, "Plant sync"
+        If showErrors Then MsgBox "Synced " & plantsSynced & " plants (" & bucketsSynced & _
+            " changed bucket(s) of " & totalBuckets & ").", vbInformation, "Plant sync"
     End If
 
 Done:
-    If showErrors And Err.Number <> 0 Then
-        MsgBox "Sync error: " & Err.Description, vbExclamation, "Plant sync"
+    Dim errNum As Long, errDesc As String
+    errNum = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    SysCmd acSysCmdClearStatus
+    DoCmd.Hourglass False
+    On Error GoTo 0
+    If showErrors And errNum <> 0 Then
+        MsgBox "Sync error: " & errDesc, vbExclamation, "Plant sync"
     End If
     mPushing = False
 End Sub
 
-' Safe DRY RUN: builds the payload from qryPlantsExport and prints diagnostics to the
-' Immediate window. Makes NO network call and does NOT touch the Google Sheet. The secret
-' is redacted in the printout. Run from the Immediate window:  modPlantSync.SyncSelfTest
+' Admin helper: clear all saved bucket hashes and re-upload EVERY plant bucket to Google Sheets.
+' Run from the Immediate window:  modPlantSync.ForceSyncAllPlants
+Public Sub ForceSyncAllPlants()
+    Dim db As DAO.Database
+    Set db = CurrentDb
+    EnsureBucketHashTable_ db
+    db.Execute "DELETE FROM " & BUCKET_HASH_TABLE & ";", dbFailOnError
+    Set db = Nothing
+    SyncPlants False, True
+End Sub
+
+' Safe DRY RUN: scans qryPlantsExport into 500-accession buckets and prints diagnostics to the
+' Immediate window. Makes NO network call and does NOT touch the Google Sheet or saved hashes.
+' Run from the Immediate window:  modPlantSync.SyncSelfTest
 Public Sub SyncSelfTest()
-    Dim headerJson As String, rowsJson As String, payload As String
-    Dim rc As Long
-    rc = BuildPayloadParts(headerJson, rowsJson)
-    payload = "{""action"":""replacePlants""," & _
-              """secret"":""***""," & _
-              """header"":" & headerJson & "," & _
-              """rows"":" & rowsJson & "}"
-    Debug.Print "--- SyncSelfTest ---"
-    Debug.Print "config:     " & ENV_URL & "=" & IIf(Len(Environ$(ENV_URL)) > 0, "SET", "MISSING") & _
+    Dim totalPlants As Long, totalBuckets As Long
+    Dim wouldSyncBuckets As Long, wouldSyncPlants As Long
+    Dim aborted As Boolean
+
+    Debug.Print "--- SyncSelfTest (dry run: no network call, no Sheet/hash write) ---"
+    Debug.Print "config:       " & ENV_URL & "=" & IIf(Len(Environ$(ENV_URL)) > 0, "SET", "MISSING") & _
                 ", " & ENV_SECRET & "=" & IIf(Len(Environ$(ENV_SECRET)) > 0, "SET", "MISSING")
-    Debug.Print "rows:       " & rc
-    Debug.Print "header:     " & headerJson
-    Debug.Print "payloadLen: " & Len(payload)
-    Debug.Print "hash:       " & HashString(payload)
-    Debug.Print "firstRow:   " & Left$(rowsJson, 400)
+    SyncPlantBuckets_ "", "", True, totalPlants, totalBuckets, wouldSyncBuckets, wouldSyncPlants, aborted
+    Debug.Print "totalPlants:  " & totalPlants
+    Debug.Print "totalBuckets: " & totalBuckets & " (width=" & PLANT_BUCKET_SIZE & ")"
+    Debug.Print "wouldUpload:  " & wouldSyncBuckets & " bucket(s), " & wouldSyncPlants & " plant(s)"
+    If totalBuckets >= wouldSyncBuckets Then
+        Debug.Print "wouldSkip:    " & (totalBuckets - wouldSyncBuckets) & " unchanged bucket(s)"
+    End If
 End Sub
 
 ' Immediate-window self-test for the per-row deduction arithmetic (ComputeDeduction_) -- pots, tubes,
@@ -1689,78 +1706,356 @@ Private Sub EnsureQueryDef_()
     Set db = Nothing
 End Sub
 
-' Reads QUERY_NAME and fills the JSON for the header array (byref) and the rows
-' array-of-arrays (byref). Returns the row count. Snapshot recordset = read-only.
-Private Function BuildPayloadParts(ByRef headerJson As String, _
-                                   ByRef rowsJson As String) As Long
+' Auto-create tblPlantBucketHashes on first run: stores the last successfully uploaded hash for
+' each 500-accession bucket so subsequent launches / "Sync now" runs skip unchanged buckets.
+Private Sub EnsureBucketHashTable_(ByRef db As DAO.Database)
+    Dim tdf As DAO.TableDef
+    On Error Resume Next
+    Set tdf = db.TableDefs(BUCKET_HASH_TABLE)
+    On Error GoTo 0
+    If Not (tdf Is Nothing) Then Exit Sub
+    db.Execute _
+        "CREATE TABLE " & BUCKET_HASH_TABLE & " (" & _
+        "[bucket_id] LONG NOT NULL, " & _
+        "[hash] TEXT(50), " & _
+        "[synced_at] DATETIME, " & _
+        "CONSTRAINT PrimaryKey PRIMARY KEY ([bucket_id]));", dbFailOnError
+End Sub
+
+Private Sub LoadBucketHashes_(ByRef db As DAO.Database, _
+                              ByRef hashes As Collection, ByRef ids As Collection)
+    Dim rs As DAO.Recordset
+    Set hashes = New Collection
+    Set ids = New Collection
+    Set rs = db.OpenRecordset( _
+        "SELECT [bucket_id], [hash] FROM " & BUCKET_HASH_TABLE & " ORDER BY [bucket_id];", _
+        dbOpenSnapshot)
+    Do While Not rs.EOF
+        ids.Add CLng(rs![bucket_id])
+        hashes.Add CStr(Nz(rs![hash], "")), CStr(CLng(rs![bucket_id]))
+        rs.MoveNext
+    Loop
+    rs.Close
+    Set rs = Nothing
+End Sub
+
+Private Sub SaveBucketHash_(ByRef db As DAO.Database, ByVal bucketId As Long, ByVal hash As String)
+    Dim qd As DAO.QueryDef
+    Set qd = db.CreateQueryDef("", _
+        "PARAMETERS pId Long, pHash Text ( 50 ), pAt DateTime; " & _
+        "UPDATE " & BUCKET_HASH_TABLE & " SET [hash]=[pHash], [synced_at]=[pAt] " & _
+        "WHERE [bucket_id]=[pId];")
+    qd.Parameters("pId").Value = bucketId
+    qd.Parameters("pHash").Value = hash
+    qd.Parameters("pAt").Value = Now()
+    qd.Execute dbFailOnError
+    If qd.RecordsAffected = 0 Then
+        Set qd = db.CreateQueryDef("", _
+            "PARAMETERS pId Long, pHash Text ( 50 ), pAt DateTime; " & _
+            "INSERT INTO " & BUCKET_HASH_TABLE & " ([bucket_id], [hash], [synced_at]) " & _
+            "VALUES ([pId], [pHash], [pAt]);")
+        qd.Parameters("pId").Value = bucketId
+        qd.Parameters("pHash").Value = hash
+        qd.Parameters("pAt").Value = Now()
+        qd.Execute dbFailOnError
+    End If
+End Sub
+
+Private Sub DeleteBucketHash_(ByRef db As DAO.Database, ByVal bucketId As Long)
+    Dim qd As DAO.QueryDef
+    Set qd = db.CreateQueryDef("", _
+        "PARAMETERS pId Long; " & _
+        "DELETE FROM " & BUCKET_HASH_TABLE & " WHERE [bucket_id]=[pId];")
+    qd.Parameters("pId").Value = bucketId
+    qd.Execute dbFailOnError
+End Sub
+
+Private Function LookupCollection_(ByRef col As Collection, ByVal key As String) As String
+    On Error Resume Next
+    LookupCollection_ = CStr(col.Item(key))
+    If Err.Number <> 0 Then
+        Err.Clear
+        LookupCollection_ = ""
+    End If
+    On Error GoTo 0
+End Function
+
+' Single-pass scan of qryPlantsExport (ordered by Ac Number), grouping into fixed 500-accession
+' buckets, hashing raw values in memory, and POSTing syncPlantsChunk ONLY for buckets whose hash
+' changed since the last successful upload. Aborts remaining buckets on the first failed POST so
+' an offline PC never stalls across dozens of timeouts; already-uploaded buckets are saved and
+' skipped on the next run. When dryRun:=True, makes no network call and writes no hashes.
+Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
+                              ByVal dryRun As Boolean, _
+                              ByRef totalPlants As Long, ByRef totalBuckets As Long, _
+                              ByRef bucketsSynced As Long, ByRef plantsSynced As Long, _
+                              ByRef aborted As Boolean)
     Dim db As DAO.Database, rs As DAO.Recordset
-    Dim i As Long, n As Long, rc As Long, k As Long
-    Dim cols() As String, cells() As String, rows() As String
+    Dim flds() As DAO.Field, fldTypes() As Integer
+    Dim cols() As String, rawCells() As String
+    Dim headerJson As String, headerKey As String
+    Dim savedHashes As Collection, savedIds As Collection, seenBuckets As Collection
+    Dim i As Long, n As Long, accCol As Long
+    Dim buf() As Variant, hashLines() As String, rowVals() As Variant
+    Dim bufCount As Long, bufCap As Long
+    Dim curBucket As Long, hasBucket As Boolean, rowBucket As Long
+    Dim acVal As Variant
+    Dim samplePrinted As Boolean
 
-    EnsureQueryDef_                        ' auto-create the query on first run
+    totalPlants = 0
+    totalBuckets = 0
+    bucketsSynced = 0
+    plantsSynced = 0
+    aborted = False
+
+    EnsureQueryDef_
     Set db = CurrentDb
-    Set rs = db.OpenRecordset(QUERY_NAME, dbOpenSnapshot)
+    EnsureBucketHashTable_ db
+    LoadBucketHashes_ db, savedHashes, savedIds
+    Set seenBuckets = New Collection
 
+    Set rs = db.OpenRecordset(QUERY_NAME, dbOpenSnapshot)
     n = rs.Fields.Count
+    ReDim flds(0 To n - 1)
+    ReDim fldTypes(0 To n - 1)
     ReDim cols(0 To n - 1)
-    ReDim cells(0 To n - 1)
+    ReDim rawCells(0 To n - 1)
+    accCol = 0
     For i = 0 To n - 1
-        cols(i) = """" & JsonEscape(rs.Fields(i).Name) & """"   ' raw Access column names
+        Set flds(i) = rs.Fields(i)
+        fldTypes(i) = flds(i).Type
+        cols(i) = """" & JsonEscape(flds(i).Name) & """"
+        If LCase$(Trim$(flds(i).Name)) = "ac number" Then accCol = i
     Next i
     headerJson = "[" & Join(cols, ",") & "]"
+    headerKey = Join(cols, Chr$(31))
 
-    If Not rs.EOF Then
-        rs.MoveLast                 ' make RecordCount accurate for a snapshot
-        rs.MoveFirst
-    End If
-    rc = rs.RecordCount
+    bufCap = 512
+    ReDim buf(0 To bufCap - 1)
+    ReDim hashLines(0 To bufCap - 1)
+    bufCount = 0
+    hasBucket = False
 
-    If rc > 0 Then
-        ReDim rows(0 To rc - 1)
-        k = 0
-        Do While Not rs.EOF
+    Do While Not rs.EOF
+        acVal = flds(accCol).Value
+        If IsNumeric(acVal) Then
+            rowBucket = CLng(Int(CDbl(acVal) / CDbl(PLANT_BUCKET_SIZE)))
+            If hasBucket And rowBucket <> curBucket Then
+                totalBuckets = totalBuckets + 1
+                seenBuckets.Add True, CStr(curBucket)
+                If Not FlushPlantBucket_(db, url, secret, dryRun, curBucket, _
+                    buf, hashLines, bufCount, n, fldTypes, headerKey, headerJson, _
+                    savedHashes, bucketsSynced, plantsSynced, samplePrinted) Then
+                    aborted = True
+                    Exit Do
+                End If
+                bufCount = 0
+            End If
+            curBucket = rowBucket
+            hasBucket = True
+
+            If bufCount >= bufCap Then
+                bufCap = bufCap * 2
+                ReDim Preserve buf(0 To bufCap - 1)
+                ReDim Preserve hashLines(0 To bufCap - 1)
+            End If
+
+            ReDim rowVals(0 To n - 1)
             For i = 0 To n - 1
-                cells(i) = JsonValue(rs.Fields(i))
+                rowVals(i) = flds(i).Value
+                rawCells(i) = HashFieldValue_(rowVals(i), fldTypes(i))
             Next i
-            rows(k) = "[" & Join(cells, ",") & "]"
-            k = k + 1
-            rs.MoveNext
-        Loop
-        rowsJson = "[" & Join(rows, ",") & "]"
-    Else
-        rowsJson = "[]"
-    End If
+            buf(bufCount) = rowVals
+            hashLines(bufCount) = Join(rawCells, Chr$(31))
+            bufCount = bufCount + 1
+            totalPlants = totalPlants + 1
+        End If
+        rs.MoveNext
+    Loop
 
     rs.Close
     Set rs = Nothing
-    Set db = Nothing
-    BuildPayloadParts = rc
-End Function
 
-' Format one DAO field as a JSON value based on its type.
-Private Function JsonValue(ByVal fld As DAO.Field) As String
-    Dim v As Variant
-    v = fld.Value
-    If IsNull(v) Then
-        JsonValue = "null"
+    If (Not aborted) And hasBucket And bufCount > 0 Then
+        totalBuckets = totalBuckets + 1
+        seenBuckets.Add True, CStr(curBucket)
+        If Not FlushPlantBucket_(db, url, secret, dryRun, curBucket, _
+            buf, hashLines, bufCount, n, fldTypes, headerKey, headerJson, _
+            savedHashes, bucketsSynced, plantsSynced, samplePrinted) Then
+            aborted = True
+        End If
+    End If
+
+    ' Clear any previously-synced bucket that no longer has rows in Access.
+    If Not aborted Then
+        Dim oldId As Long, fromAc As String, toAc As String, emptyPayload As String
+        For i = 1 To savedIds.Count
+            oldId = savedIds.Item(i)
+            If Len(LookupCollection_(seenBuckets, CStr(oldId))) = 0 Then
+                If dryRun Then
+                    bucketsSynced = bucketsSynced + 1
+                Else
+                    fromAc = Format$(CDbl(oldId) * CDbl(PLANT_BUCKET_SIZE), "0")
+                    toAc = Format$(CDbl(oldId + 1) * CDbl(PLANT_BUCKET_SIZE), "0")
+                    SysCmd acSysCmdSetStatus, "Plant sync: clearing " & fromAc & "-" & _
+                        Format$(CDbl(oldId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0") & "..."
+                    DoCmd.Hourglass True
+                    emptyPayload = "{""action"":""syncPlantsChunk""," & _
+                                   """secret"":""" & JsonEscape(secret) & """," & _
+                                   """fromAc"":" & fromAc & "," & _
+                                   """toAc"":" & toAc & "," & _
+                                   """header"":" & headerJson & "," & _
+                                   """rows"":[]}"
+                    If PostJson(url, emptyPayload) Then
+                        DeleteBucketHash_ db, oldId
+                        bucketsSynced = bucketsSynced + 1
+                    Else
+                        aborted = True
+                        Exit For
+                    End If
+                End If
+            End If
+        Next i
+    End If
+
+    Set db = Nothing
+End Sub
+
+' Hash one buffered bucket; skip immediately when unchanged, otherwise build JSON for just this
+' <=500-row bucket and POST syncPlantsChunk. Returns False only on a failed network POST.
+Private Function FlushPlantBucket_(ByRef db As DAO.Database, ByVal url As String, ByVal secret As String, _
+                                   ByVal dryRun As Boolean, ByVal bucketId As Long, _
+                                   ByRef buf() As Variant, ByRef hashLines() As String, _
+                                   ByVal bufCount As Long, ByVal colCount As Long, _
+                                   ByRef fldTypes() As Integer, _
+                                   ByVal headerKey As String, ByVal headerJson As String, _
+                                   ByRef savedHashes As Collection, _
+                                   ByRef bucketsSynced As Long, ByRef plantsSynced As Long, _
+                                   ByRef samplePrinted As Boolean) As Boolean
+    Dim hSlice() As String, bucketHash As String, savedHash As String
+    Dim k As Long, i As Long
+
+    ReDim hSlice(0 To bufCount - 1)
+    For k = 0 To bufCount - 1
+        hSlice(k) = hashLines(k)
+    Next k
+    bucketHash = HashString(headerKey & Chr$(30) & Join(hSlice, Chr$(30)))
+    savedHash = LookupCollection_(savedHashes, CStr(bucketId))
+
+    If bucketHash = savedHash Then
+        FlushPlantBucket_ = True
         Exit Function
     End If
-    Select Case fld.Type
+
+    If dryRun Then
+        bucketsSynced = bucketsSynced + 1
+        plantsSynced = plantsSynced + bufCount
+        If Not samplePrinted Then
+            Dim sampleRowsJson As String
+            sampleRowsJson = BuildBucketRowsJson_(buf, bufCount, colCount, fldTypes)
+            Debug.Print "sampleBucket: " & Format$(CDbl(bucketId) * CDbl(PLANT_BUCKET_SIZE), "0") & _
+                        "-" & Format$(CDbl(bucketId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0") & _
+                        " (" & bufCount & " rows, jsonLen=" & Len(sampleRowsJson) & ")"
+            Debug.Print "firstRow:     " & Left$(sampleRowsJson, 400)
+            samplePrinted = True
+        End If
+        FlushPlantBucket_ = True
+        Exit Function
+    End If
+
+    Dim fromAc As String, toAc As String, endLabel As String
+    Dim rowsJson As String, payload As String
+    fromAc = Format$(CDbl(bucketId) * CDbl(PLANT_BUCKET_SIZE), "0")
+    toAc = Format$(CDbl(bucketId + 1) * CDbl(PLANT_BUCKET_SIZE), "0")
+    endLabel = Format$(CDbl(bucketId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0")
+
+    SysCmd acSysCmdSetStatus, "Plant sync: uploading " & fromAc & "-" & endLabel & _
+        " (" & bufCount & " plants)..."
+    DoCmd.Hourglass True
+
+    rowsJson = BuildBucketRowsJson_(buf, bufCount, colCount, fldTypes)
+    payload = "{""action"":""syncPlantsChunk""," & _
+              """secret"":""" & JsonEscape(secret) & """," & _
+              """fromAc"":" & fromAc & "," & _
+              """toAc"":" & toAc & "," & _
+              """header"":" & headerJson & "," & _
+              """rows"":" & rowsJson & "}"
+
+    If PostJson(url, payload) Then
+        SaveBucketHash_ db, bucketId, bucketHash
+        bucketsSynced = bucketsSynced + 1
+        plantsSynced = plantsSynced + bufCount
+        FlushPlantBucket_ = True
+    Else
+        FlushPlantBucket_ = False
+    End If
+End Function
+
+' Serialize one buffered bucket (<=500 rows) into a JSON array-of-arrays.
+Private Function BuildBucketRowsJson_(ByRef buf() As Variant, ByVal bufCount As Long, _
+                                      ByVal colCount As Long, ByRef fldTypes() As Integer) As String
+    Dim rows() As String, cells() As String, rowVals As Variant
+    Dim k As Long, i As Long
+    If bufCount <= 0 Then
+        BuildBucketRowsJson_ = "[]"
+        Exit Function
+    End If
+    ReDim rows(0 To bufCount - 1)
+    ReDim cells(0 To colCount - 1)
+    For k = 0 To bufCount - 1
+        rowVals = buf(k)
+        For i = 0 To colCount - 1
+            cells(i) = JsonValueRaw_(rowVals(i), fldTypes(i))
+        Next i
+        rows(k) = "[" & Join(cells, ",") & "]"
+    Next k
+    BuildBucketRowsJson_ = "[" & Join(rows, ",") & "]"
+End Function
+
+' Canonical string for fast bucket hashing (no JSON escaping).
+Private Function HashFieldValue_(ByVal v As Variant, ByVal fldType As Integer) As String
+    If IsNull(v) Then
+        HashFieldValue_ = ""
+        Exit Function
+    End If
+    Select Case fldType
         Case dbBoolean
-            JsonValue = IIf(v, "true", "false")
+            HashFieldValue_ = IIf(v, "1", "0")
         Case dbByte, dbInteger, dbLong, dbSingle, dbDouble, dbCurrency, dbDecimal, dbBigInt
-            ' Force a dot decimal separator regardless of Windows regional settings.
-            JsonValue = Replace(CStr(v), ",", ".")
+            HashFieldValue_ = Replace(CStr(v), ",", ".")
         Case dbDate
-            JsonValue = """" & Format$(v, "yyyy-mm-dd hh:nn:ss") & """"
+            HashFieldValue_ = Format$(v, "yyyy-mm-dd hh:nn:ss")
         Case Else
-            JsonValue = """" & JsonEscape(CStr(v)) & """"
+            HashFieldValue_ = CStr(v)
     End Select
 End Function
 
-' Minimal JSON string escaping.
+' Format one raw DAO field value as a JSON value based on its field type.
+Private Function JsonValueRaw_(ByVal v As Variant, ByVal fldType As Integer) As String
+    If IsNull(v) Then
+        JsonValueRaw_ = "null"
+        Exit Function
+    End If
+    Select Case fldType
+        Case dbBoolean
+            JsonValueRaw_ = IIf(v, "true", "false")
+        Case dbByte, dbInteger, dbLong, dbSingle, dbDouble, dbCurrency, dbDecimal, dbBigInt
+            ' Force a dot decimal separator regardless of Windows regional settings.
+            JsonValueRaw_ = Replace(CStr(v), ",", ".")
+        Case dbDate
+            JsonValueRaw_ = """" & Format$(v, "yyyy-mm-dd hh:nn:ss") & """"
+        Case Else
+            JsonValueRaw_ = """" & JsonEscape(CStr(v)) & """"
+    End Select
+End Function
+
+' Minimal JSON string escaping. Scans via UTF-16LE byte array so the common path (no raw control
+' chars < 32) returns immediately without per-character allocations.
 Private Function JsonEscape(ByVal s As String) As String
-    Dim i As Long, code As Long, c As String, out As String
+    If Len(s) = 0 Then
+        JsonEscape = ""
+        Exit Function
+    End If
     s = Replace(s, "\", "\\")
     s = Replace(s, """", "\""")
     s = Replace(s, vbCrLf, "\n")
@@ -1769,19 +2064,34 @@ Private Function JsonEscape(ByVal s As String) As String
     s = Replace(s, vbTab, "\t")
     ' Any OTHER control character (U+0000..U+001F: backspace, form-feed, vertical tab, NUL, ...) is
     ' illegal raw inside a JSON string -- JSON.parse on the server rejects it and the WHOLE push
-    ' fails. These slip in via text pasted from Word/PDF, so escape them as \u00XX. (We mask AscW to
-    ' an unsigned 16-bit code unit because AscW is signed: chars >= U+8000 return negative and would
-    ' otherwise be mistaken for control chars.)
-    For i = 1 To Len(s)
-        c = Mid$(s, i, 1)
-        code = AscW(c) And &HFFFF&
-        If code < 32 Then
-            out = out & "\u" & Right$("000" & Hex$(code), 4)
-        Else
-            out = out & c
+    ' fails. These slip in via text pasted from Word/PDF, so escape them as \u00XX.
+    Dim b() As Byte
+    Dim i As Long, lastIdx As Long, hasCtrl As Boolean
+    b = s
+    lastIdx = UBound(b)
+    For i = 0 To lastIdx Step 2
+        If b(i + 1) = 0 And b(i) < 32 Then
+            hasCtrl = True
+            Exit For
         End If
     Next i
-    JsonEscape = out
+    If Not hasCtrl Then
+        JsonEscape = s
+        Exit Function
+    End If
+    Dim parts() As String, k As Long, code As Long
+    ReDim parts(0 To Len(s) - 1)
+    k = 0
+    For i = 0 To lastIdx Step 2
+        If b(i + 1) = 0 And b(i) < 32 Then
+            code = b(i)
+            parts(k) = "\u" & Right$("000" & Hex$(code), 4)
+        Else
+            parts(k) = Mid$(s, k + 1, 1)
+        End If
+        k = k + 1
+    Next i
+    JsonEscape = Join(parts, "")
 End Function
 
 ' POST the payload. Returns True only on HTTP 200 with an {"ok":true} body. Thin wrapper around
@@ -1816,18 +2126,24 @@ Fail:
     PostJsonResponse = False
 End Function
 
-' Deterministic 31-bit polynomial hash of the payload, returned as hex.
-' Intermediate math is done in Double (exact for integers < 2^53) so the
-' multiply-then-mod never overflows a 32-bit Long. Collision risk is negligible
-' for change-detection; worst case is one skipped sync, corrected on the next
-' real change. Runs every ~10 min, so the per-character loop cost is irrelevant.
+' Deterministic 31-bit polynomial hash over UTF-16LE code units, returned as hex.
+' Converts the string to a Byte() array once (zero Mid$ allocations) and uses Double for exact
+' integer math < 2^53. Collision risk is negligible for bucket change detection.
 Private Function HashString(ByVal s As String) As String
     Const P As Double = 2147483647#    ' 2^31 - 1 (Mersenne prime)
     Const M As Double = 131#
-    Dim h As Double, t As Double, i As Long, n As Long
-    n = Len(s)
-    For i = 1 To n
-        t = h * M + AscW(Mid$(s, i, 1))
+    Dim b() As Byte
+    Dim h As Double, t As Double, code As Double
+    Dim i As Long, lastIdx As Long
+    If Len(s) = 0 Then
+        HashString = "0"
+        Exit Function
+    End If
+    b = s
+    lastIdx = UBound(b)
+    For i = 0 To lastIdx Step 2
+        code = CDbl(b(i)) + CDbl(b(i + 1)) * 256#
+        t = h * M + code
         h = t - Int(t / P) * P         ' h = t mod P, stays < 2^31, exact in Double
     Next i
     HashString = Hex$(CLng(h))

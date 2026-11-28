@@ -1,15 +1,21 @@
 # Access → Google Sheets plant sync (nursery PC setup)
 
-Pushes the in-stock plant view from the nursery's Access front-end (`GFRBG.mdb`) to the Apps Script
-web app as the `replacePlants` action — a full-mirror rewrite of the `Plants` tab. Runs as an in-app
-**Form Timer** (Option A): only while the database is open, which is exactly when the nursery is
-operating and stock changes. No Windows Task Scheduler, no second copy of the database, no
-always-on requirement.
+Pushes the full plant catalogue (both in-stock and zero-stock batches) from the nursery's Access
+front-end (`GFRBG.mdb`) to the Apps Script web app via `syncPlantsChunk` — a chunked, diff-only
+sync into the `Plants` tab, sliced into fixed 500-accession buckets (`[fromAc, toAc)`). Android
+devices continue to receive only in-stock plants (`Pots + Tubes + Misc + Stock > 0`) because Apps
+Script filters out zero-stock rows on device syncs.
 
-The VBA lives in [`backend/access/modPlantSync.bas`](../../backend/access/modPlantSync.bas) — push
-routine, payload builder, change-detection, HTTP POST. It also embeds the export query (`PLANTS_SQL`):
-Batches ⋈ Species on `Id No`, all 43 columns, filtered to `Pots+Tubes+Misc+Stock > 0`, one row per
-accession — and auto-creates it (`qryPlantsExport`) on first run.
+Runs on **Access launch** and via the manual **"Sync now"** button (no 10-minute background timer
+required). Because each 500-accession bucket is hashed locally, only the first run performs the
+initial multi-chunk backfill; subsequent launches and "Sync now" clicks upload only the few buckets
+that actually changed.
+
+The VBA lives in [`backend/access/modPlantSync.bas`](../../backend/access/modPlantSync.bas) — reverse
+sync, chunked push routine, per-bucket change detection (`tblPlantBucketHashes`), and HTTP POST. It
+also embeds the export query (`PLANTS_SQL`): Batches ⋈ Species on `Id No`, all 43 columns, all
+non-null accessions ordered by `Ac Number` — and auto-creates/refreshes it (`qryPlantsExport`) on
+every run.
 
 ## One-time setup
 
@@ -39,20 +45,18 @@ accession — and auto-creates it (`qryPlantsExport`) on first run.
    close and reopen Access so it picks up the new values (`Environ` reads the environment captured at
    launch). If either variable is missing, `SyncPlants` does nothing.
 
-4. **Wire the timer.** Open the always-open form (the switchboard / main menu) in Design view →
-   Property Sheet → **Event** tab:
-   - Set **Timer Interval** = `600000` (10 minutes; tune to taste).
-   - On **On Timer**, choose `[Event Procedure]` and put:
-     ```vba
-     Private Sub Form_Timer()
-         modPlantSync.SyncPlants            ' silent; errors swallowed
-     End Sub
-     ```
+4. **Wire launch sync.** On the switchboard / main menu form in Design view → Property Sheet →
+   **Event** tab → **On Load**, choose `[Event Procedure]` and put:
+   ```vba
+   Private Sub Form_Load()
+       modPlantSync.SyncPlants              ' silent; errors swallowed
+   End Sub
+   ```
 
-5. **Add a "Sync now" button** (optional but handy). Place a button on the form → On Click event:
+5. **Add a "Sync now" button.** Place a button on the form → On Click event:
    ```vba
    Private Sub btnSyncNow_Click()
-       modPlantSync.SyncPlants True, True   ' force = True, showErrors = True
+       modPlantSync.SyncPlants True, True   ' shows summary/errors; still bucket-hash-gated
    End Sub
    ```
 
@@ -64,19 +68,22 @@ accession — and auto-creates it (`qryPlantsExport`) on first run.
 - **Sync runs only where both environment variables are set** (the nursery PC). On any other copy
   `SyncPlants` exits immediately and never contacts Google — that's the home-copy safeguard. Use
   `SyncSelfTest` in the Immediate window to check: its `config:` line reports each variable SET or
-  MISSING (it never prints the secret value).
-- **Every tick** it runs `qryPlantsExport`, builds the exact JSON payload, and hashes it. If the hash
-  matches the last **successful** push (stored via `SaveSetting` under `GFRBG\PlantSync\LastHash`), it
-  **skips the POST** — so an idle nursery makes no cloud calls. Any change to the exported data (stock
-  counts, a plant selling out of the filter, or an edited Species column) changes the hash and
-  triggers a push.
-- The hash is saved **only on a confirmed `ok` response**, so a failed push automatically retries on
-  the next tick (nothing lost).
-- A **re-entrancy guard** prevents a slow POST from overlapping the next tick.
-- The first run (no stored hash) always pushes.
+  MISSING (it never prints the secret value) and prints how many buckets would upload vs skip.
+- **Per-bucket diffing (`tblPlantBucketHashes`).** Every run scans `qryPlantsExport` in a single
+  read-only pass, groups rows into fixed 500-accession buckets (`0–499`, `500–999`, …), and hashes
+  raw values directly in memory (no JSON building/escaping for unchanged buckets). Any bucket whose
+  hash matches `tblPlantBucketHashes` is skipped with zero network calls.
+- **First run & resumable backfill.** The first run uploads every bucket one 500-row chunk at a time
+  (showing progress in Access's bottom-left status bar). Each bucket's hash is saved **only on a
+  confirmed `ok` response**; if the network drops mid-way, Access stops immediately (avoiding a
+  cascade of timeouts) and resumes from the unfinished bucket on the next launch or "Sync now".
+- **Admin full re-upload.** Because `SyncPlants` stays bucket-hash-gated (so "Sync now" remains fast),
+  run `modPlantSync.ForceSyncAllPlants` from the Immediate window if you ever need to clear
+  `tblPlantBucketHashes` and force a full re-upload of every bucket.
+- A **re-entrancy guard** prevents overlapping syncs.
 - Each successful action is timestamped on the **`SyncStatus`** tab of the Sheet (rolling log of
   the last 500 sync events, newest first; columns Event, Direction, Last Sync, Detail, Device
-  Prefix), so you can see recent plant pushes from Access and pulls / pushes with devices.
+  Prefix), so you can see recent plant chunk pushes from Access and pulls / pushes with devices.
   Device Prefix is the requesting device's two-digit prefix when a device is a party; blank for
   Access↔Sheet-only events.
 
@@ -84,7 +91,8 @@ accession — and auto-creates it (`qryPlantsExport`) on first run.
 
 - The push uses `MSXML2.ServerXMLHTTP.6.0` with short timeouts; it follows the Apps Script
   302-redirect automatically.
-- `SyncPlants` from the timer never shows UI. Use the button (`showErrors:=True`) for manual checks.
-- The `Plants` sheet ends up with the raw Access column names; the backend's `getPlants`/`parsePlants`
-  reads them (accession ← `Ac Number`, group ← `Plant Type`, light ← `Sun/Shade`, name composed from
-  `Genus`/`Species`/`Cultivar`), so the Android app is unaffected.
+- `SyncPlants` on launch never shows UI. Use the button (`showErrors:=True`) for manual checks.
+- The `Plants` sheet holds all 43 Access columns for both in-stock and zero-stock batches, sorted by
+  `Ac Number`. Apps Script projects only the ~14 lightweight device columns and filters to
+  `stock > 0` (`parseDevicePlants`), so Android phones keep receiving only in-stock plants and stay
+  unaffected by zero-stock rows.

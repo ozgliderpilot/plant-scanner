@@ -5,8 +5,9 @@
  * ADR-0017 / ADR-0018.
  *
  *   - plantListSync   -> one round trip: optional queue appends then plant-list import (new app)
- *   - getPlants       -> reads the "Plants" sheet, returns plant objects (compat for old apps)
- *   - replacePlants   -> full-mirror rewrite of the "Plants" sheet from Access (in-stock plants only)
+ *   - getPlants       -> reads the "Plants" sheet, returns in-stock plant objects (compat for old apps)
+ *   - replacePlants   -> full-mirror rewrite of the "Plants" sheet from Access (compat)
+ *   - syncPlantsChunk -> range-scoped [fromAc, toAc) replace of the "Plants" sheet from Access (all stock)
  *   - appendSales     -> appends sales rows to "Sales" (deduped by receipt #), stamping each newly
  *                        appended row's sync_status "Pending" for the Access reverse sync (auto-export/push),
  *                        and predicts Plants-tab stock deductions (#80)
@@ -48,6 +49,7 @@ function doPost(e) {
       case 'plantListSync': return handlePlantListSync_(body);
       case 'getPlants': return handleGetPlants_(body);
       case 'replacePlants': return handleReplacePlants_(body);
+      case 'syncPlantsChunk': return handleSyncPlantsChunk_(body);
       case 'appendSales': return handleAppendSales_(body);
       case 'appendCulls': return handleAppendCulls_(body);
       case 'appendPrintLabels': return handleAppendPrintLabels_(body);
@@ -132,14 +134,57 @@ function setCachedPlantListFingerprint_(fingerprint) {
   PropertiesService.getScriptProperties().setProperty(PLANT_LIST_FINGERPRINT_KEY_, String(fingerprint || ''));
 }
 
-/** Recompute and store the plant-list fingerprint from the current Plants sheet. */
+/**
+ * Read only the wanted columns of `sheet` across `[startRow .. startRow+numRows-1]`, coalesced
+ * into contiguous column spans so device syncs skip heavy Access-only columns (Description,
+ * Cultivation Notes, etc.). Row alignment matches the sheet 1-to-1.
+ */
+function readSheetColumns_(sheet, startRow, numRows, fullHeader, wantedLowerNames) {
+  if (!sheet || numRows < 1 || !fullHeader || !fullHeader.length) return [];
+  var spans = selectColumnSpans(fullHeader, wantedLowerNames);
+  if (!spans.length) return [];
+  var selectedCols = 0;
+  for (var s = 0; s < spans.length; s++) selectedCols += spans[s].width;
+  if (spans.length === 1 && spans[0].startCol === 0 && selectedCols === fullHeader.length) {
+    return sheet.getRange(startRow, 1, numRows, fullHeader.length).getValues();
+  }
+  var blocks = spans.map(function (sp) {
+    return sheet.getRange(startRow, sp.startCol + 1, numRows, sp.width).getValues();
+  });
+  var out = new Array(numRows);
+  for (var r = 0; r < numRows; r++) {
+    var row = [];
+    for (var b = 0; b < blocks.length; b++) {
+      var slice = blocks[b][r];
+      for (var c = 0; c < slice.length; c++) row.push(slice[c]);
+    }
+    out[r] = row;
+  }
+  return out;
+}
+
+/**
+ * Read the Plants sheet (header + all rows) projected to `DEVICE_PLANT_COLUMNS` only.
+ * Preserves 0-based `rowIndex` alignment with the live sheet for `predictStockUpdates`.
+ */
+function readDevicePlantValues_(sheet) {
+  if (!sheet || sheet.getLastRow() < 1) return [];
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1) return [];
+  var header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var projected = readSheetColumns_(sheet, 1, lastRow, header, DEVICE_PLANT_COLUMNS);
+  return projected.length ? projected : [header];
+}
+
+/** Recompute and store the plant-list fingerprint from the current Plants sheet (in-stock only). */
 function refreshPlantListFingerprint_() {
   var sheet = SpreadsheetApp.getActive().getSheetByName('Plants');
   if (!sheet) {
     setCachedPlantListFingerprint_('');
     return '';
   }
-  var plants = parsePlants(sheet.getDataRange().getValues());
+  var plants = parseDevicePlants(readDevicePlantValues_(sheet));
   var fp = computePlantListFingerprint(plants);
   setCachedPlantListFingerprint_(fp);
   return fp;
@@ -181,7 +226,7 @@ function handlePlantListSync_(body) {
 
     var state = {
       cachedFingerprint: cached,
-      plantsValues: sheetValues_('Plants'),
+      plantsValues: readDevicePlantValues_(SpreadsheetApp.getActive().getSheetByName('Plants')),
     };
     if (hasSales) state.salesValues = sheetValues_('Sales');
     if (hasCulls) state.cullsValues = sheetValues_('Culls');
@@ -305,8 +350,8 @@ function handleGetPlants_(body) {
 
     var sheet = SpreadsheetApp.getActive().getSheetByName('Plants');
     if (!sheet) return json_({ ok: false, error: 'No "Plants" sheet found' });
-    var values = sheet.getDataRange().getValues();
-    var plants = parsePlants(values);
+    var values = readDevicePlantValues_(sheet);
+    var plants = parseDevicePlants(values);
     var fingerprint = computePlantListFingerprint(plants);
     setCachedPlantListFingerprint_(fingerprint);
     recordSync_('Plant list to device', 'Sheet → device', plants.length + ' plants', body.devicePrefix);
@@ -339,11 +384,123 @@ function handleReplacePlants_(body) {
     if (plan.rows.length > 0) forceTextColumn_(sheet, 2, plan.rows.length, accCol);
     sheet.getRange(1, 1, out.length, plan.header.length).setValues(out);
 
-    var fingerprint = computePlantListFingerprint(parsePlants(out));
+    var fingerprint = computePlantListFingerprint(parseDevicePlants(out));
     setCachedPlantListFingerprint_(fingerprint);
 
     recordSync_('Plants from Access', 'Access → Sheet', plan.rows.length + ' plants', '');
     return json_({ ok: true, written: plan.rows.length });
+  });
+}
+
+function formatChunkLabel_(fromAc, toAc) {
+  if (fromAc !== null && toAc !== null) return 'chunk ' + fromAc + '–' + (toAc - 1);
+  if (fromAc !== null) return 'chunk ' + fromAc + '+';
+  if (toAc !== null) return 'chunk <' + toAc;
+  return 'chunk all';
+}
+
+function handleSyncPlantsChunk_(body) {
+  if (!body.header || !body.rows) return json_({ ok: false, error: 'Missing header/rows' });
+
+  return withDocumentLock_(function () {
+    var ss = SpreadsheetApp.getActive();
+    var sheet = ss.getSheetByName('Plants');
+    if (!sheet) sheet = ss.insertSheet('Plants');
+
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    var existingHeader = lastRow >= 1 && lastCol >= 1
+      ? sheet.getRange(1, 1, 1, lastCol).getValues()[0]
+      : [];
+    var existingAccCol = accessionColIndex(existingHeader);
+    if (existingAccCol < 0) existingAccCol = 0;
+    var existingAccessions = [];
+    if (lastRow >= 2 && lastCol >= 1) {
+      var accRange = sheet.getRange(2, existingAccCol + 1, lastRow - 1, 1).getValues();
+      for (var i = 0; i < accRange.length; i++) existingAccessions.push(accRange[i][0]);
+    }
+
+    var plan = planPlantChunkSync(
+      existingHeader, existingAccessions, body.header, body.rows, body.fromAc, body.toAc,
+    );
+    if (plan.error) return json_({ ok: false, error: plan.error });
+
+    var accCol = accessionColIndex(plan.header);
+    if (accCol < 0) accCol = 0;
+    var numCols = plan.header.length;
+
+    if (plan.mode === 'rebuild') {
+      var fullExisting = lastRow >= 1 && lastCol >= 1 ? sheet.getDataRange().getValues() : [];
+      var merged = mergePlantChunkFull(fullExisting, plan.header, plan.rows, plan.fromAc, plan.toAc);
+      var out = [merged.header].concat(merged.rows);
+      sheet.clearContents();
+      if (merged.rows.length > 0) forceTextColumn_(sheet, 2, merged.rows.length, accCol);
+      sheet.getRange(1, 1, out.length, merged.header.length).setValues(out);
+      setCachedPlantListFingerprint_(computePlantListFingerprint(parseDevicePlants(out)));
+    } else {
+      var startRow = plan.startIndex + 2;
+      var cachedFp = getCachedPlantListFingerprint_();
+      var oldHadStock = false;
+      if (plan.deleteCount > 0 && cachedFp) {
+        var stockSpans = selectColumnSpans(existingHeader, STOCK_COUNT_COLUMNS);
+        if (stockSpans.length) {
+          var stockHeader = [];
+          for (var si = 0; si < stockSpans.length; si++) {
+            for (var sc = 0; sc < stockSpans[si].width; sc++) {
+              stockHeader.push(existingHeader[stockSpans[si].startCol + sc]);
+            }
+          }
+          var oldStockBlock = readSheetColumns_(
+            sheet, startRow, plan.deleteCount, existingHeader, STOCK_COUNT_COLUMNS,
+          );
+          oldHadStock = rowsHaveInStock(stockHeader, oldStockBlock);
+        } else {
+          oldHadStock = true; // conservative when stock columns absent
+        }
+      }
+      var newHasStock = rowsHaveInStock(plan.header, plan.rows);
+
+      if (plan.headerChanged) {
+        sheet.getRange(1, 1, 1, numCols).setValues([plan.header]);
+      }
+
+      var newCount = plan.rows.length;
+      if (newCount > plan.deleteCount) {
+        if (!plan.isTail) {
+          sheet.insertRowsBefore(startRow + plan.deleteCount, newCount - plan.deleteCount);
+        }
+        forceTextColumn_(sheet, startRow, newCount, accCol);
+        sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
+      } else if (newCount === plan.deleteCount) {
+        if (newCount > 0) {
+          forceTextColumn_(sheet, startRow, newCount, accCol);
+          sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
+        }
+      } else {
+        if (newCount > 0) {
+          forceTextColumn_(sheet, startRow, newCount, accCol);
+          sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
+        }
+        var excess = plan.deleteCount - newCount;
+        if (plan.isTail) {
+          sheet.getRange(startRow + newCount, 1, excess, Math.max(numCols, lastCol)).clearContents();
+        } else {
+          sheet.deleteRows(startRow + newCount, excess);
+        }
+      }
+
+      if (oldHadStock || newHasStock || !cachedFp) {
+        refreshPlantListFingerprint_();
+      }
+    }
+
+    recordSync_(
+      'Plants from Access',
+      'Access → Sheet',
+      formatChunkLabel_(plan.fromAc, plan.toAc) + ': ' + plan.rows.length + ' plants',
+      '',
+    );
+    return json_({ ok: true, written: plan.rows.length, mode: plan.mode });
   });
 }
 
@@ -440,11 +597,11 @@ function handleAppendExport_(body, opts) {
 function predictPlantsStock_(exportHeader, appendedRows, kind) {
   var plantsSheet = SpreadsheetApp.getActive().getSheetByName('Plants');
   if (!plantsSheet || plantsSheet.getLastRow() < 2) return;
-  var values = plantsSheet.getDataRange().getValues();
+  var values = readDevicePlantValues_(plantsSheet);
   var updates = predictStockUpdates(values, exportHeader, appendedRows, kind);
   if (!updates.length) return;
 
-  var header = values[0];
+  var header = sheetHeaderRow_(plantsSheet);
   var iPots = headerColIndex(header, 'potsinnursery');
   var iTubes = headerColIndex(header, 'tubesinnursery');
   var iMisc = headerColIndex(header, 'miscinnursery');
