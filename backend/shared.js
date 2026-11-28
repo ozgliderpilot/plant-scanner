@@ -123,7 +123,9 @@ function emptyToNull(v) {
 }
 
 function rowStr(row, idx) {
-  return idx >= 0 ? String(row[idx]).trim() : '';
+  if (idx < 0) return '';
+  var v = row[idx];
+  return (v === undefined || v === null) ? '' : String(v).trim();
 }
 
 /**
@@ -260,7 +262,7 @@ function parsePlants(values) {
   var out = [];
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
-    var accession = iAcc >= 0 ? String(row[iAcc]).trim() : '';
+    var accession = rowStr(row, iAcc);
     if (!accession) continue;
     out.push({
       accession: accession,

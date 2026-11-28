@@ -101,12 +101,12 @@ Private Const PLANT_BUCKET_SIZE  As Long = 500
 Private Const BUCKET_HASH_TABLE  As String = "tblPlantBucketHashes"
 
 ' ---- HTTP timeouts (ms): resolve, connect, send, receive -------------------
-' Keep resolve/connect short (5s) so an offline PC fails fast, while receive (45s) outlasts
-' Apps Script's 30s document lock if another device is mid-sync.
+' Keep resolve/connect short (5s) so an offline PC fails fast, while receive (120s) outlasts
+' Apps Script's 30s document lock and a rare full-sheet self-heal rebuild (~77s on ~24k rows).
 Private Const T_RESOLVE As Long = 5000
 Private Const T_CONNECT As Long = 5000
 Private Const T_SEND    As Long = 10000
-Private Const T_RECEIVE As Long = 45000
+Private Const T_RECEIVE As Long = 120000
 
 Private mPushing As Boolean   ' re-entrancy guard
 
@@ -156,7 +156,9 @@ Public Sub SyncPlants(Optional ByVal force As Boolean = False, _
     If aborted Then
         If showErrors Then
             If plantsSynced > 0 Then
-                MsgBox "Sync did not finish (" & plantsSynced & " accessions uploaded so far) - please try again to resume.", _
+                MsgBox "Sync did not finish (" & plantsSynced & _
+                    IIf(plantsSynced = 1, " accession", " accessions") & _
+                    " uploaded so far) - please try again to resume.", _
                     vbExclamation, "Plant sync"
             Else
                 MsgBox "Sync failed - please check the internet connection and try again.", _
@@ -164,10 +166,12 @@ Public Sub SyncPlants(Optional ByVal force As Boolean = False, _
             End If
         End If
     ElseIf bucketsSynced = 0 Then
-        If showErrors Then MsgBox "Already up to date (" & totalPlants & " accessions).", _
+        If showErrors Then MsgBox "Already up to date (" & totalPlants & _
+            IIf(totalPlants = 1, " accession", " accessions") & ").", _
             vbInformation, "Plant sync"
     Else
-        If showErrors Then MsgBox "Sync complete (" & totalPlants & " accessions up to date).", _
+        If showErrors Then MsgBox "Sync complete (" & totalPlants & _
+            IIf(totalPlants = 1, " accession", " accessions") & " up to date).", _
             vbInformation, "Plant sync"
     End If
 
@@ -1915,6 +1919,7 @@ Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
                     SysCmd acSysCmdSetStatus, "Updating accessions " & fromAc & "-" & _
                         Format$(CDbl(oldId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0") & "..."
                     DoCmd.Hourglass True
+                    DoEvents
                     emptyPayload = "{""action"":""syncPlantsChunk""," & _
                                    """secret"":""" & JsonEscape(secret) & """," & _
                                    """fromAc"":" & fromAc & "," & _
@@ -1985,8 +1990,9 @@ Private Function FlushPlantBucket_(ByRef db As DAO.Database, ByVal url As String
     endLabel = Format$(CDbl(bucketId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0")
 
     SysCmd acSysCmdSetStatus, "Syncing accessions " & fromAc & "-" & endLabel & _
-        " (" & bufCount & " accessions)..."
+        " (" & bufCount & IIf(bufCount = 1, " accession", " accessions") & ")..."
     DoCmd.Hourglass True
+    DoEvents
 
     rowsJson = BuildBucketRowsJson_(buf, bufCount, colCount, fldTypes)
     payload = "{""action"":""syncPlantsChunk""," & _

@@ -583,7 +583,8 @@ function handleSyncPlantsChunk_(body) {
     recordSync_(
       'Plants from Access',
       'Access → Sheet',
-      formatChunkLabel_(plan.fromAc, plan.toAc) + ': ' + plan.rows.length + ' accessions',
+      formatChunkLabel_(plan.fromAc, plan.toAc) + ': ' + plan.rows.length +
+        (plan.rows.length === 1 ? ' accession' : ' accessions'),
       '',
     );
     return json_({ ok: true, written: plan.rows.length, mode: plan.mode });

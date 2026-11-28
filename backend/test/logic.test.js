@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const {
   isAuthorized, isDeviceBoundAction, planDeviceAuthorization,
-  emptyToNull, parsePlants, parseDevicePlants, hasStockColumns, isPlantInStock, rowsHaveInStock,
+  emptyToNull, rowStr, parsePlants, parseDevicePlants, hasStockColumns, isPlantInStock, rowsHaveInStock,
   DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
   splitCacheChunks, joinCacheChunks,
   planPlantChunkSync, mergePlantChunkFull,
@@ -1787,4 +1787,37 @@ test('planPlantChunkSync triggers rebuild on unsorted sheet or changed header, a
     ['10', 'A', '', 3],
     ['510', 'New', 'sp', 0],
   ]);
+});
+
+test('rowStr and parseDevicePlants treat JSON null cells the same as empty sheet cells', () => {
+  assert.strictEqual(rowStr([null, undefined, '  ok  '], 0), '');
+  assert.strictEqual(rowStr([null, undefined, '  ok  '], 1), '');
+  assert.strictEqual(rowStr([null, undefined, '  ok  '], 2), 'ok');
+
+  const hdr = [
+    'Ac Number', 'Genus', 'Species', 'Cultivar', 'Common Name',
+    'Plant Type', 'Sun/Shade', 'PotsInNursery', 'TubesInNursery',
+    'MiscInNursery', 'StockInNursery', 'PotsForSale', 'TubesForSale', 'MiscForSale',
+  ];
+  const fromJson = [
+    hdr,
+    [8250, 'Rhododendron', 'dielsianum', null, null, 'Rhododendron', 'Sun', 0, 0, 0, 1, false, false, false],
+    [null, 'Ignored', 'row', null, null, null, null, 1, 0, 0, 0, false, false, false],
+  ];
+  const fromSheet = [
+    hdr,
+    ['8250', 'Rhododendron', 'dielsianum', '', '', 'Rhododendron', 'Sun', 0, 0, 0, 1, false, false, false],
+    ['', 'Ignored', 'row', '', '', '', '', 1, 0, 0, 0, false, false, false],
+  ];
+
+  const parsedJson = parseDevicePlants(fromJson);
+  const parsedSheet = parseDevicePlants(fromSheet);
+  assert.strictEqual(parsedJson.length, 1);
+  assert.strictEqual(parsedJson[0].cultivar, '');
+  assert.strictEqual(parsedJson[0].commonName, '');
+  assert.deepStrictEqual(parsedJson, parsedSheet);
+  assert.strictEqual(
+    computePlantListFingerprint(parsedJson),
+    computePlantListFingerprint(parsedSheet),
+  );
 });
