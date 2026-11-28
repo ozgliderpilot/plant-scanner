@@ -154,14 +154,21 @@ Public Sub SyncPlants(Optional ByVal force As Boolean = False, _
     SyncPlantBuckets_ url, secret, False, totalPlants, totalBuckets, bucketsSynced, plantsSynced, aborted
 
     If aborted Then
-        If showErrors Then MsgBox "Sync stopped after " & bucketsSynced & " bucket(s) (" & _
-            plantsSynced & " plants) - will resume on the next sync.", vbExclamation, "Plant sync"
+        If showErrors Then
+            If plantsSynced > 0 Then
+                MsgBox "Sync did not finish (" & plantsSynced & " accessions uploaded so far) - please try again to resume.", _
+                    vbExclamation, "Plant sync"
+            Else
+                MsgBox "Sync failed - please check the internet connection and try again.", _
+                    vbExclamation, "Plant sync"
+            End If
+        End If
     ElseIf bucketsSynced = 0 Then
-        If showErrors Then MsgBox "Already up to date (" & totalPlants & " plants across " & _
-            totalBuckets & " buckets).", vbInformation, "Plant sync"
+        If showErrors Then MsgBox "Already up to date (" & totalPlants & " accessions).", _
+            vbInformation, "Plant sync"
     Else
-        If showErrors Then MsgBox "Synced " & plantsSynced & " plants (" & bucketsSynced & _
-            " changed bucket(s) of " & totalBuckets & ").", vbInformation, "Plant sync"
+        If showErrors Then MsgBox "Sync complete (" & totalPlants & " accessions up to date).", _
+            vbInformation, "Plant sync"
     End If
 
 Done:
@@ -1905,7 +1912,7 @@ Private Sub SyncPlantBuckets_(ByVal url As String, ByVal secret As String, _
                 Else
                     fromAc = Format$(CDbl(oldId) * CDbl(PLANT_BUCKET_SIZE), "0")
                     toAc = Format$(CDbl(oldId + 1) * CDbl(PLANT_BUCKET_SIZE), "0")
-                    SysCmd acSysCmdSetStatus, "Plant sync: clearing " & fromAc & "-" & _
+                    SysCmd acSysCmdSetStatus, "Updating accessions " & fromAc & "-" & _
                         Format$(CDbl(oldId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0") & "..."
                     DoCmd.Hourglass True
                     emptyPayload = "{""action"":""syncPlantsChunk""," & _
@@ -1977,8 +1984,8 @@ Private Function FlushPlantBucket_(ByRef db As DAO.Database, ByVal url As String
     toAc = Format$(CDbl(bucketId + 1) * CDbl(PLANT_BUCKET_SIZE), "0")
     endLabel = Format$(CDbl(bucketId + 1) * CDbl(PLANT_BUCKET_SIZE) - 1, "0")
 
-    SysCmd acSysCmdSetStatus, "Plant sync: uploading " & fromAc & "-" & endLabel & _
-        " (" & bufCount & " plants)..."
+    SysCmd acSysCmdSetStatus, "Syncing accessions " & fromAc & "-" & endLabel & _
+        " (" & bufCount & " accessions)..."
     DoCmd.Hourglass True
 
     rowsJson = BuildBucketRowsJson_(buf, bufCount, colCount, fldTypes)

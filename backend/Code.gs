@@ -476,10 +476,10 @@ function handleReplacePlants_(body) {
 }
 
 function formatChunkLabel_(fromAc, toAc) {
-  if (fromAc !== null && toAc !== null) return 'chunk ' + fromAc + '–' + (toAc - 1);
-  if (fromAc !== null) return 'chunk ' + fromAc + '+';
-  if (toAc !== null) return 'chunk <' + toAc;
-  return 'chunk all';
+  if (fromAc !== null && toAc !== null) return 'accessions ' + fromAc + '–' + (toAc - 1);
+  if (fromAc !== null) return 'accessions ' + fromAc + '+';
+  if (toAc !== null) return 'accessions <' + toAc;
+  return 'all accessions';
 }
 
 function handleSyncPlantsChunk_(body) {
@@ -583,7 +583,7 @@ function handleSyncPlantsChunk_(body) {
     recordSync_(
       'Plants from Access',
       'Access → Sheet',
-      formatChunkLabel_(plan.fromAc, plan.toAc) + ': ' + plan.rows.length + ' plants',
+      formatChunkLabel_(plan.fromAc, plan.toAc) + ': ' + plan.rows.length + ' accessions',
       '',
     );
     return json_({ ok: true, written: plan.rows.length, mode: plan.mode });
