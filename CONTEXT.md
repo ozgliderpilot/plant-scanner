@@ -113,10 +113,11 @@ The single device↔Sheets round trip: export the sync queue, then import the pl
 _Avoid_: export now, update plant list (as separate one-way actions), full sync (ambiguous)
 
 **Full mirror**:
-Rewriting the device's local plant cache in one go from Sheets (in-stock accessions only,
-stock-gated on the Apps Script side; see ADR-0005 and ADR-0019). The Sheet `Plants` tab itself
-mirrors the full Access catalogue (all stock levels) in fixed 500-accession chunks via
-`syncPlantsChunk` (ADR-0019), superseding the earlier full-rewrite `replacePlants` push.
+Rewriting the device's local plant cache in one go from the Sheet's in-stock `Plants` tab (see
+ADR-0005 and ADR-0019). Access mirrors the complete catalogue (all stock levels) into `AllPlants`
+in fixed 500-accession chunks via `syncPlantsChunk` (ADR-0019), and Apps Script keeps `Plants`
+in lockstep with in-stock rows only (`stock > 0`) for both nursery reports and device sync,
+superseding the earlier full-rewrite `replacePlants` push.
 _Avoid_: upsert, plant delta (on the device)
 
 **Plant-list fingerprint**:

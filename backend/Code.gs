@@ -7,7 +7,8 @@
  *   - plantListSync   -> one round trip: optional queue appends then plant-list import (new app)
  *   - getPlants       -> reads the "Plants" sheet, returns in-stock plant objects (compat for old apps)
  *   - replacePlants   -> full-mirror rewrite of the "Plants" sheet from Access (compat)
- *   - syncPlantsChunk -> range-scoped [fromAc, toAc) replace of the "Plants" sheet from Access (all stock)
+ *   - syncPlantsChunk -> range-scoped [fromAc, toAc) replace of "AllPlants" (all stock) and
+ *                        in-stock-only sync of "Plants" (for reports and device sync)
  *   - appendSales     -> appends sales rows to "Sales" (deduped by receipt #), stamping each newly
  *                        appended row's sync_status "Pending" for the Access reverse sync (auto-export/push),
  *                        and predicts Plants-tab stock deductions (#80)
@@ -489,112 +490,167 @@ function formatChunkLabel_(fromAc, toAc) {
   return 'all accessions';
 }
 
+function applyPlantChunkToSheet_(sheet, incomingHeader, incomingRows, fromAc, toAc, opts) {
+  var inStockOnly = !!(opts && opts.inStockOnly);
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var existingHeader = lastRow >= 1 && lastCol >= 1
+    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0]
+    : [];
+  var existingAccCol = accessionColIndex(existingHeader);
+  if (existingAccCol < 0) existingAccCol = 0;
+  var existingAccessions = [];
+  if (lastRow >= 2 && lastCol >= 1) {
+    var accRange = sheet.getRange(2, existingAccCol + 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < accRange.length; i++) existingAccessions.push(accRange[i][0]);
+  }
+
+  var plan = planPlantChunkSync(
+    existingHeader, existingAccessions, incomingHeader, incomingRows, fromAc, toAc,
+  );
+  if (plan.error) return { error: plan.error };
+
+  var accCol = accessionColIndex(plan.header);
+  if (accCol < 0) accCol = 0;
+  var numCols = plan.header.length;
+
+  if (plan.mode === 'rebuild') {
+    var fullExisting = lastRow >= 1 && lastCol >= 1 ? sheet.getDataRange().getValues() : [];
+    var merged = mergePlantChunkFull(fullExisting, plan.header, plan.rows, plan.fromAc, plan.toAc);
+    var mergedRows = inStockOnly ? filterInStockRows(merged.header, merged.rows) : merged.rows;
+    var out = [merged.header].concat(mergedRows);
+    sheet.clearContents();
+    if (mergedRows.length > 0) forceTextColumn_(sheet, 2, mergedRows.length, accCol);
+    sheet.getRange(1, 1, out.length, merged.header.length).setValues(out);
+    return {
+      ok: true,
+      mode: 'rebuild',
+      mutated: true,
+      written: plan.rows.length,
+      header: merged.header,
+      rows: plan.rows,
+      fromAc: plan.fromAc,
+      toAc: plan.toAc,
+      rebuiltValues: out,
+    };
+  }
+
+  var newCount = plan.rows.length;
+  var mutated = plan.headerChanged || plan.deleteCount > 0 || newCount > 0;
+  if (!mutated) {
+    return {
+      ok: true,
+      mode: 'slice',
+      mutated: false,
+      written: 0,
+      header: plan.header,
+      rows: plan.rows,
+      fromAc: plan.fromAc,
+      toAc: plan.toAc,
+    };
+  }
+
+  var startRow = plan.startIndex + 2;
+  if (plan.headerChanged) {
+    sheet.getRange(1, 1, 1, numCols).setValues([plan.header]);
+  }
+
+  if (newCount > plan.deleteCount) {
+    if (!plan.isTail) {
+      sheet.insertRowsBefore(startRow + plan.deleteCount, newCount - plan.deleteCount);
+    }
+    forceTextColumn_(sheet, startRow, newCount, accCol);
+    sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
+  } else if (newCount === plan.deleteCount) {
+    if (newCount > 0) {
+      forceTextColumn_(sheet, startRow, newCount, accCol);
+      sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
+    }
+  } else {
+    if (newCount > 0) {
+      forceTextColumn_(sheet, startRow, newCount, accCol);
+      sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
+    }
+    var excess = plan.deleteCount - newCount;
+    if (plan.isTail) {
+      sheet.getRange(startRow + newCount, 1, excess, Math.max(numCols, lastCol)).clearContent();
+    } else {
+      sheet.deleteRows(startRow + newCount, excess);
+    }
+  }
+
+  return {
+    ok: true,
+    mode: 'slice',
+    mutated: true,
+    written: newCount,
+    header: plan.header,
+    rows: plan.rows,
+    fromAc: plan.fromAc,
+    toAc: plan.toAc,
+  };
+}
+
 function handleSyncPlantsChunk_(body) {
   if (!body.header || !body.rows) return json_({ ok: false, error: 'Missing header/rows' });
 
   return withDocumentLock_(function () {
     var ss = SpreadsheetApp.getActive();
-    var sheet = ss.getSheetByName('Plants');
-    if (!sheet) sheet = ss.insertSheet('Plants');
+    var allPlantsSheet = ss.getSheetByName('AllPlants');
+    if (!allPlantsSheet) allPlantsSheet = ss.insertSheet('AllPlants');
 
-    var lastRow = sheet.getLastRow();
-    var lastCol = sheet.getLastColumn();
-    var existingHeader = lastRow >= 1 && lastCol >= 1
-      ? sheet.getRange(1, 1, 1, lastCol).getValues()[0]
-      : [];
-    var existingAccCol = accessionColIndex(existingHeader);
-    if (existingAccCol < 0) existingAccCol = 0;
-    var existingAccessions = [];
-    if (lastRow >= 2 && lastCol >= 1) {
-      var accRange = sheet.getRange(2, existingAccCol + 1, lastRow - 1, 1).getValues();
-      for (var i = 0; i < accRange.length; i++) existingAccessions.push(accRange[i][0]);
+    var allResult = applyPlantChunkToSheet_(
+      allPlantsSheet, body.header, body.rows, body.fromAc, body.toAc, { inStockOnly: false },
+    );
+    if (allResult.error) return json_({ ok: false, error: allResult.error });
+
+    // Keep the in-stock "Plants" sheet (reports + device sync) in lockstep with AllPlants.
+    var plantsSheet = ss.getSheetByName('Plants');
+    var plantsWasEmpty = !plantsSheet || plantsSheet.getLastRow() === 0;
+    if (!plantsSheet) plantsSheet = ss.insertSheet('Plants');
+
+    var inStockRows = filterInStockRows(allResult.header, allResult.rows);
+    var plantsResult;
+    if (plantsWasEmpty && allPlantsSheet.getLastRow() > 1 + allResult.written) {
+      var allValues = allResult.rebuiltValues || allPlantsSheet.getDataRange().getValues();
+      var allHeader = allValues.length ? allValues[0] : allResult.header;
+      var allInStock = filterInStockRows(allHeader, allValues.slice(1));
+      var rebuiltOut = [allHeader].concat(allInStock);
+      var accCol = accessionColIndex(allHeader);
+      if (accCol < 0) accCol = 0;
+      plantsSheet.clearContents();
+      if (allInStock.length > 0) forceTextColumn_(plantsSheet, 2, allInStock.length, accCol);
+      plantsSheet.getRange(1, 1, rebuiltOut.length, allHeader.length).setValues(rebuiltOut);
+      plantsResult = { ok: true, mode: 'rebuild', mutated: true, rebuiltValues: rebuiltOut };
+    } else {
+      plantsResult = applyPlantChunkToSheet_(
+        plantsSheet, allResult.header, inStockRows, allResult.fromAc, allResult.toAc, { inStockOnly: true },
+      );
+      if (plantsResult.error) return json_({ ok: false, error: plantsResult.error });
     }
 
-    var plan = planPlantChunkSync(
-      existingHeader, existingAccessions, body.header, body.rows, body.fromAc, body.toAc,
-    );
-    if (plan.error) return json_({ ok: false, error: plan.error });
-
-    var accCol = accessionColIndex(plan.header);
-    if (accCol < 0) accCol = 0;
-    var numCols = plan.header.length;
-
-    if (plan.mode === 'rebuild') {
-      var fullExisting = lastRow >= 1 && lastCol >= 1 ? sheet.getDataRange().getValues() : [];
-      var merged = mergePlantChunkFull(fullExisting, plan.header, plan.rows, plan.fromAc, plan.toAc);
-      var out = [merged.header].concat(merged.rows);
-      sheet.clearContents();
-      if (merged.rows.length > 0) forceTextColumn_(sheet, 2, merged.rows.length, accCol);
-      sheet.getRange(1, 1, out.length, merged.header.length).setValues(out);
-      var rebuiltPlants = parseDevicePlants(out);
+    if (plantsResult.rebuiltValues) {
+      var rebuiltPlants = parseDevicePlants(plantsResult.rebuiltValues);
       var rebuiltFp = computePlantListFingerprint(rebuiltPlants);
       setCachedPlantListFingerprint_(rebuiltFp);
       putCachedDevicePlants_(rebuiltFp, rebuiltPlants);
-    } else {
-      var startRow = plan.startIndex + 2;
-      var cachedFp = getCachedPlantListFingerprint_();
-      var oldHadStock = false;
-      if (plan.deleteCount > 0 && cachedFp) {
-        var stockSpans = selectColumnSpans(existingHeader, STOCK_COUNT_COLUMNS, 2);
-        if (stockSpans.length) {
-          var stockHeader = [];
-          for (var si = 0; si < stockSpans.length; si++) {
-            for (var sc = 0; sc < stockSpans[si].width; sc++) {
-              stockHeader.push(existingHeader[stockSpans[si].startCol + sc]);
-            }
-          }
-          var oldStockBlock = readSheetColumns_(
-            sheet, startRow, plan.deleteCount, existingHeader, STOCK_COUNT_COLUMNS, 2,
-          );
-          oldHadStock = rowsHaveInStock(stockHeader, oldStockBlock);
-        } else {
-          oldHadStock = true; // conservative when stock columns absent
-        }
-      }
-      var newHasStock = rowsHaveInStock(plan.header, plan.rows);
-
-      if (plan.headerChanged) {
-        sheet.getRange(1, 1, 1, numCols).setValues([plan.header]);
-      }
-
-      var newCount = plan.rows.length;
-      if (newCount > plan.deleteCount) {
-        if (!plan.isTail) {
-          sheet.insertRowsBefore(startRow + plan.deleteCount, newCount - plan.deleteCount);
-        }
-        forceTextColumn_(sheet, startRow, newCount, accCol);
-        sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
-      } else if (newCount === plan.deleteCount) {
-        if (newCount > 0) {
-          forceTextColumn_(sheet, startRow, newCount, accCol);
-          sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
-        }
-      } else {
-        if (newCount > 0) {
-          forceTextColumn_(sheet, startRow, newCount, accCol);
-          sheet.getRange(startRow, 1, newCount, numCols).setValues(plan.rows);
-        }
-        var excess = plan.deleteCount - newCount;
-        if (plan.isTail) {
-          sheet.getRange(startRow + newCount, 1, excess, Math.max(numCols, lastCol)).clearContents();
-        } else {
-          sheet.deleteRows(startRow + newCount, excess);
-        }
-      }
-
-      if (oldHadStock || newHasStock || !cachedFp) {
-        refreshPlantListFingerprint_();
-      }
+    } else if (plantsResult.mutated || !getCachedPlantListFingerprint_()) {
+      refreshPlantListFingerprint_();
     }
 
     recordSync_(
       'Plants from Access',
       'Access → Sheet',
-      formatChunkLabel_(plan.fromAc, plan.toAc) + ': ' + plan.rows.length +
-        (plan.rows.length === 1 ? ' accession' : ' accessions'),
+      formatChunkLabel_(allResult.fromAc, allResult.toAc) + ': ' + allResult.written +
+        (allResult.written === 1 ? ' accession' : ' accessions'),
       '',
     );
-    return json_({ ok: true, written: plan.rows.length, mode: plan.mode });
+    return json_({
+      ok: true,
+      written: allResult.written,
+      inStockWritten: inStockRows.length,
+      mode: allResult.mode,
+    });
   });
 }
 

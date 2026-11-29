@@ -329,6 +329,29 @@ function parseDevicePlants(values) {
 }
 
 /**
+ * Filter raw sheet `rows` (aligned to `header`) down to in-stock rows only
+ * (`PotsInNursery + TubesInNursery + MiscInNursery + StockInNursery > 0`).
+ * Used to keep the in-stock "Plants" sheet (reports + device sync) in lockstep with "AllPlants".
+ * Legacy sheets without stock columns return all rows unchanged.
+ */
+function filterInStockRows(header, rows) {
+  if (!rows || rows.length === 0) return [];
+  if (!hasStockColumns(header)) return rows.slice();
+  var iPots = headerColIndex(header, 'potsinnursery');
+  var iTubes = headerColIndex(header, 'tubesinnursery');
+  var iMisc = headerColIndex(header, 'miscinnursery');
+  var iStock = headerColIndex(header, 'stockinnursery');
+  var out = [];
+  for (var r = 0; r < rows.length; r++) {
+    var row = rows[r];
+    if (rowNum(row, iPots) + rowNum(row, iTubes) + rowNum(row, iMisc) + rowNum(row, iStock) > 0) {
+      out.push(row);
+    }
+  }
+  return out;
+}
+
+/**
  * True when any data row in `rows` (aligned to `header`) has nursery stock > 0, or when stock
  * columns are absent (legacy sheet).
  */
@@ -1592,7 +1615,7 @@ if (typeof module !== 'undefined' && module.exports) {
     isAuthorized, isDeviceBoundAction, DEVICE_BOUND_ACTIONS, planDeviceAuthorization,
     emptyToNull, rowStr, rowNum, composePlantName, isUnknownPlantName,
     pickPlantEnrichment, PLANT_ENRICHMENT_FIELDS, parsePlants, parseDevicePlants,
-    hasStockColumns, isPlantInStock, rowsHaveInStock,
+    hasStockColumns, isPlantInStock, filterInStockRows, rowsHaveInStock,
     DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
     DEVICE_PLANTS_CACHE_CHUNK_LEN, splitCacheChunks, joinCacheChunks,
     parseNumericAccession, inAcRange, planPlantChunkSync, mergePlantChunkFull,

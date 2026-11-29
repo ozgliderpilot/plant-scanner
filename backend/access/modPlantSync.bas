@@ -16,11 +16,12 @@ Option Explicit
 '    1d. Repots-in (reverse sync): Pending Repots rows -> absolute Batches stock
 '       counts (T/P/M/Stock) + three *ForSale flags, ledgered by repot_id.
 '    2. Plant push ("syncPlantsChunk"): chunked, diff-only sync of ALL plants
-'       (both in-stock and zero-stock) from qryPlantsExport into the "Plants"
+'       (both in-stock and zero-stock) from qryPlantsExport into the "AllPlants"
 '       sheet, sliced into fixed 500-accession buckets ([fromAc, toAc)).
 '       Only buckets whose local hash changed since the last successful upload
-'       (stored in tblPlantBucketHashes) are uploaded. Phones still receive only
-'       in-stock plants because Apps Script filters stock > 0 on device syncs.
+'       (stored in tblPlantBucketHashes) are uploaded. Apps Script keeps the
+'       in-stock "Plants" sheet (reports + Android devices) in lockstep with
+'       AllPlants, writing only rows with stock > 0.
 '  Reverse-sync phases run FIRST so the same run's push already reflects the freshly
 '  updated stock (a just-sold-out or just-repotted accession is correct on the Sheet now).
 '

@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const {
   isAuthorized, isDeviceBoundAction, planDeviceAuthorization,
-  emptyToNull, rowStr, parsePlants, parseDevicePlants, hasStockColumns, isPlantInStock, rowsHaveInStock,
+  emptyToNull, rowStr, parsePlants, parseDevicePlants, hasStockColumns, isPlantInStock, filterInStockRows, rowsHaveInStock,
   DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
   splitCacheChunks, joinCacheChunks,
   planPlantChunkSync, mergePlantChunkFull,
@@ -1544,7 +1544,7 @@ test('parseDevicePlants keeps all rows on legacy sheets without stock columns', 
   assert.deepStrictEqual(plants.map((p) => p.accession), ['2021-1', '2021-2']);
 });
 
-test('isPlantInStock and rowsHaveInStock check all four stock count columns', () => {
+test('isPlantInStock, filterInStockRows, and rowsHaveInStock check all four stock count columns', () => {
   assert.strictEqual(isPlantInStock({ potsInNursery: 0, tubesInNursery: 0, miscInNursery: 0, stockInNursery: 0 }), false);
   assert.strictEqual(isPlantInStock({ potsInNursery: 0, tubesInNursery: 0, miscInNursery: 1, stockInNursery: 0 }), true);
   assert.strictEqual(isPlantInStock({ potsInNursery: 0, tubesInNursery: 0, miscInNursery: 0, stockInNursery: 1 }), true);
@@ -1554,6 +1554,22 @@ test('isPlantInStock and rowsHaveInStock check all four stock count columns', ()
   assert.strictEqual(rowsHaveInStock(header, [['100', 0, 0, 0, 0], ['101', 0, 3, 0, 0]]), true);
   assert.strictEqual(rowsHaveInStock(header, []), false);
   assert.strictEqual(rowsHaveInStock(['accession', 'name'], [['100', 'Wattle']]), true);
+
+  const mixedRows = [
+    ['100', 0, 0, 0, 0],
+    ['101', 2, 0, 0, 0],
+    ['102', null, '', 0, 0],
+    ['103', 0, 0, 0, 1],
+  ];
+  assert.deepStrictEqual(filterInStockRows(header, mixedRows), [
+    ['101', 2, 0, 0, 0],
+    ['103', 0, 0, 0, 1],
+  ]);
+  assert.deepStrictEqual(filterInStockRows(header, []), []);
+  assert.deepStrictEqual(
+    filterInStockRows(['accession', 'name'], [['100', 'Wattle']]),
+    [['100', 'Wattle']],
+  );
 });
 
 test('selectColumnSpans projects the 43-col Access header to lightweight device columns only', () => {

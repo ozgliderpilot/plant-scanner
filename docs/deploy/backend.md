@@ -164,10 +164,11 @@ Manual prod deploy (emergency): `npm run deploy:prod` with local `.clasp.prod.js
   - Nested queue result is `{ appended, skipped }` or `{ error }`. `ok: false` only before any write.
 - `POST {secret, action:"getPlants", devicePrefix, deviceSecret}` → `{ok, plants:[...], count, updatedAt}`
   (compat for old apps; filters to in-stock rows when stock columns exist)
-- `POST {secret, action:"syncPlantsChunk", fromAc, toAc, header:[...], rows:[[...]]}` → `{ok, written, mode}`
-  - Access-only (shared secret). Replaces the contiguous `[fromAc, toAc)` slice on `Plants` in place
-    (or rebuilds sorted order if the sheet was manually re-sorted) and refreshes the phone
-    plant-list fingerprint only when in-stock rows are affected.
+- `POST {secret, action:"syncPlantsChunk", fromAc, toAc, header:[...], rows:[[...]]}` → `{ok, written, inStockWritten, mode}`
+  - Access-only (shared secret). Replaces the contiguous `[fromAc, toAc)` slice on `AllPlants` in
+    place (all stock levels, self-healing sort/header via rebuild) and keeps the in-stock `Plants`
+    tab (reports + device sync) in lockstep with `stock > 0` rows only, refreshing the phone
+    plant-list fingerprint only when `Plants` is affected.
 - `POST {secret, action:"appendSales", header:[...], rows:[[...]]}` → `{ok, appended, skipped}`
   (compat for old apps)
   - Appends to `Sales`; **skips any row whose receipt # already exists** (no double counting), so a

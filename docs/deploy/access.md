@@ -2,9 +2,9 @@
 
 Pushes the full plant catalogue (both in-stock and zero-stock batches) from the nursery's Access
 front-end (`GFRBG.mdb`) to the Apps Script web app via `syncPlantsChunk` — a chunked, diff-only
-sync into the `Plants` tab, sliced into fixed 500-accession buckets (`[fromAc, toAc)`). Android
-devices continue to receive only in-stock plants (`Pots + Tubes + Misc + Stock > 0`) because Apps
-Script filters out zero-stock rows on device syncs.
+sync into the `AllPlants` tab, sliced into fixed 500-accession buckets (`[fromAc, toAc)`). Apps
+Script keeps the `Plants` tab synced with **in-stock plants only** (`Pots + Tubes + Misc + Stock > 0`),
+so both Google Sheets reports and Android devices continue to see only in-stock accessions.
 
 Runs on **Access launch** and via the manual **"Sync now"** button (no 10-minute background timer
 required). Because each 500-accession bucket is hashed locally, only the first run performs the
@@ -92,7 +92,7 @@ every run.
 - The push uses `MSXML2.ServerXMLHTTP.6.0` with short timeouts; it follows the Apps Script
   302-redirect automatically.
 - `SyncPlants` on launch never shows UI. Use the button (`showErrors:=True`) for manual checks.
-- The `Plants` sheet holds all 43 Access columns for both in-stock and zero-stock batches, sorted by
-  `Ac Number`. Apps Script projects only the ~14 lightweight device columns and filters to
-  `stock > 0` (`parseDevicePlants`), so Android phones keep receiving only in-stock plants and stay
-  unaffected by zero-stock rows.
+- The `AllPlants` sheet holds all 43 Access columns for both in-stock and zero-stock batches,
+  sorted by `Ac Number`. Apps Script keeps the `Plants` sheet in lockstep with **in-stock batches
+  only** (`stock > 0`), so Google Sheets reports and Android phones continue to see only in-stock
+  plants and stay fast.
