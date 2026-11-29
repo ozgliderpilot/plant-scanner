@@ -2,7 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert');
 const {
   isAuthorized, isDeviceBoundAction, planDeviceAuthorization,
-  emptyToNull, parsePlants, composePlantName, filterNewRows, planPlantReplace,
+  emptyToNull, rowStr, parsePlants, parseDevicePlants, hasStockColumns, isPlantInStock, filterInStockRows, rowsHaveInStock,
+  DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
+  splitCacheChunks, joinCacheChunks,
+  planPlantChunkSync, mergePlantChunkFull,
+  composePlantName, filterNewRows, planPlantReplace,
   accessionColIndex, selectPendingSales, resolveSalesMarks, ensureSyncStatusColumn,
   SYNC_STATUS_HISTORY_HEADER, buildSyncStatusHistoryRow,
   selectPendingCulls, resolveCullMarks, isStockPlantCull, computeCullDeduction, computeSalesDeduction,
@@ -32,6 +36,7 @@ test('isDeviceBoundAction covers Android sync actions only', () => {
   assert.strictEqual(isDeviceBoundAction('appendRepots'), true);
   assert.strictEqual(isDeviceBoundAction('plantListSync'), true);
   assert.strictEqual(isDeviceBoundAction('replacePlants'), false);
+  assert.strictEqual(isDeviceBoundAction('syncPlantsChunk'), false);
   assert.strictEqual(isDeviceBoundAction('pendingSales'), false);
   assert.strictEqual(isDeviceBoundAction('markSalesSynced'), false);
 });
@@ -1512,4 +1517,339 @@ test('labels-only export with matching fingerprint → unchanged', () => {
   assert.strictEqual(plan.response.plants, undefined);
   assert.strictEqual(plan.stampPlantList, false);
   assert.strictEqual(plan.stockUpdates.length, 0);
+});
+
+// ---- All-plants chunked sync & in-stock device filtering ----
+
+test('parseDevicePlants filters zero-stock rows when stock columns are present', () => {
+  const values = [
+    ['Ac Number', 'Genus', 'Species', 'PotsInNursery', 'TubesInNursery', 'MiscInNursery', 'StockInNursery'],
+    ['100', 'Acacia', 'pycnantha', 0, 0, 0, 0],
+    ['101', 'Banksia', 'marginata', 2, 0, 0, 0],
+    ['102', 'Grevillea', 'robusta', 0, 0, 0, 1],
+    ['103', 'Hakea', 'sericea', '', '', '', ''],
+  ];
+  const plants = parseDevicePlants(values);
+  assert.deepStrictEqual(plants.map((p) => p.accession), ['101', '102']);
+});
+
+test('parseDevicePlants keeps all rows on legacy sheets without stock columns', () => {
+  const values = [
+    ['accession', 'name', 'group', 'light'],
+    ['2021-1', 'Wattle', 'Tree', 'Sun'],
+    ['2021-2', 'Banksia', 'Shrub', 'Part shade'],
+  ];
+  assert.strictEqual(hasStockColumns(values[0]), false);
+  const plants = parseDevicePlants(values);
+  assert.deepStrictEqual(plants.map((p) => p.accession), ['2021-1', '2021-2']);
+});
+
+test('isPlantInStock, filterInStockRows, and rowsHaveInStock check all four stock count columns', () => {
+  assert.strictEqual(isPlantInStock({ potsInNursery: 0, tubesInNursery: 0, miscInNursery: 0, stockInNursery: 0 }), false);
+  assert.strictEqual(isPlantInStock({ potsInNursery: 0, tubesInNursery: 0, miscInNursery: 1, stockInNursery: 0 }), true);
+  assert.strictEqual(isPlantInStock({ potsInNursery: 0, tubesInNursery: 0, miscInNursery: 0, stockInNursery: 1 }), true);
+
+  const header = ['Ac Number', 'PotsInNursery', 'TubesInNursery', 'MiscInNursery', 'StockInNursery'];
+  assert.strictEqual(rowsHaveInStock(header, [['100', 0, 0, 0, 0], ['101', '', 0, 0, 0]]), false);
+  assert.strictEqual(rowsHaveInStock(header, [['100', 0, 0, 0, 0], ['101', 0, 3, 0, 0]]), true);
+  assert.strictEqual(rowsHaveInStock(header, []), false);
+  assert.strictEqual(rowsHaveInStock(['accession', 'name'], [['100', 'Wattle']]), true);
+
+  const mixedRows = [
+    ['100', 0, 0, 0, 0],
+    ['101', 2, 0, 0, 0],
+    ['102', null, '', 0, 0],
+    ['103', 0, 0, 0, 1],
+  ];
+  assert.deepStrictEqual(filterInStockRows(header, mixedRows), [
+    ['101', 2, 0, 0, 0],
+    ['103', 0, 0, 0, 1],
+  ]);
+  assert.deepStrictEqual(filterInStockRows(header, []), []);
+  assert.deepStrictEqual(
+    filterInStockRows(['accession', 'name'], [['100', 'Wattle']]),
+    [['100', 'Wattle']],
+  );
+});
+
+test('selectColumnSpans projects the 43-col Access header to lightweight device columns only', () => {
+  const accessHeader = [
+    'Ac Number', 'Id No', 'Source', 'Material Type', 'Date of Sowing/Cutting', 'Date Potted',
+    'LabelsLastPrinted', 'NoLastPrinted', 'NoPrinted', 'PotsInNursery', 'TubesInNursery',
+    'PotsForSale', 'TubesForSale', 'MiscInNursery', 'MiscForSale', 'StockInNursery',
+    'RBGSourced', 'CBD', 'Genus', 'Species', 'Cultivar', 'Family', 'Plant Type', 'Common Name',
+    'Origin', 'Description', 'Cultivation Notes', 'Flowers In', 'Sun/Shade',
+    'Coast Tolerant', 'Drought Tolerant', 'Frost Tender', 'Wet/Dry', 'Soil Type',
+    'Weed Potential', 'Australian/Exotic', 'WidthLower', 'HeightLower', 'WidthUpper',
+    'HeightUpper', 'Photo', 'Flower Colour', 'PotSuitable',
+  ];
+  const spans = selectColumnSpans(accessHeader, DEVICE_PLANT_COLUMNS);
+  const selected = [];
+  spans.forEach((sp) => {
+    for (let i = 0; i < sp.width; i++) selected.push(accessHeader[sp.startCol + i]);
+  });
+  assert.deepStrictEqual(selected, [
+    'Ac Number',
+    'PotsInNursery', 'TubesInNursery', 'PotsForSale', 'TubesForSale',
+    'MiscInNursery', 'MiscForSale', 'StockInNursery',
+    'Genus', 'Species', 'Cultivar', 'Plant Type', 'Common Name',
+    'Sun/Shade',
+  ]);
+  assert.strictEqual(selected.includes('Description'), false);
+  assert.strictEqual(selected.includes('Cultivation Notes'), false);
+  assert.deepStrictEqual(spans, [
+    { startCol: 0, width: 1 },
+    { startCol: 9, width: 7 },
+    { startCol: 18, width: 3 },
+    { startCol: 22, width: 2 },
+    { startCol: 28, width: 1 },
+  ]);
+
+  // maxGap=1 bridges Family (1 col) into 4 spans while still skipping Description/Cultivation Notes
+  const bridged = selectColumnSpans(accessHeader, DEVICE_PLANT_COLUMNS, 1);
+  assert.deepStrictEqual(bridged, [
+    { startCol: 0, width: 1 },
+    { startCol: 9, width: 7 },
+    { startCol: 18, width: 6 },
+    { startCol: 28, width: 1 },
+  ]);
+  const bridgedCols = [];
+  bridged.forEach((sp) => {
+    for (let i = 0; i < sp.width; i++) bridgedCols.push(accessHeader[sp.startCol + i]);
+  });
+  assert.strictEqual(bridgedCols.includes('Description'), false);
+  assert.strictEqual(bridgedCols.includes('Cultivation Notes'), false);
+
+  // maxGap=2 merges all 4 stock count columns into 1 contiguous span (PotsInNursery..StockInNursery)
+  assert.deepStrictEqual(selectColumnSpans(accessHeader, STOCK_COUNT_COLUMNS, 2), [
+    { startCol: 9, width: 7 },
+  ]);
+});
+
+test('splitCacheChunks and joinCacheChunks round-trip and reject partial eviction', () => {
+  const chunks = splitCacheChunks('abcdefghij', 4);
+  assert.deepStrictEqual(chunks, ['abcd', 'efgh', 'ij']);
+  const map = { 'k:0': 'abcd', 'k:1': 'efgh', 'k:2': 'ij' };
+  assert.strictEqual(joinCacheChunks(map, 'k:', 3), 'abcdefghij');
+  assert.strictEqual(joinCacheChunks({ 'k:0': 'abcd', 'k:2': 'ij' }, 'k:', 3), null);
+  assert.deepStrictEqual(splitCacheChunks('', 4), []);
+  assert.strictEqual(joinCacheChunks({}, 'k:', 0), '');
+});
+
+test('planPlantListSync uses cachedPlants and skips Plants read on labels-only matching sync', () => {
+  const plants = plantsForSync();
+  const parsed = parseDevicePlants(plants);
+  const fp = computePlantListFingerprint(parsed);
+
+  // printLabels-only + matching fingerprint needs no plantsValues at all
+  const labelsOnly = planPlantListSync(
+    { plantListFingerprint: fp, printLabels: { rows: [labelSyncRow('07-4')] } },
+    { cachedFingerprint: fp },
+  );
+  assert.strictEqual(labelsOnly.response.ok, true);
+  assert.deepStrictEqual(labelsOnly.response.printLabels, { appended: 1, skipped: 0 });
+  assert.strictEqual(labelsOnly.response.unchanged, true);
+  assert.strictEqual(labelsOnly.cacheFingerprint, null);
+  assert.strictEqual(labelsOnly.cachePlants, null);
+
+  // Stale (non-blank) fingerprint with cachedPlants serves directly from cache (no plantsValues)
+  const cacheHit = planPlantListSync(
+    { plantListFingerprint: 'old-fp' },
+    { cachedFingerprint: fp, cachedPlants: parsed },
+  );
+  assert.strictEqual(cacheHit.response.unchanged, false);
+  assert.strictEqual(cacheHit.response.plantListFingerprint, fp);
+  assert.deepStrictEqual(cacheHit.response.plants, parsed);
+  assert.strictEqual(cacheHit.stampPlantList, true);
+  assert.strictEqual(cacheHit.cacheFingerprint, null);
+
+  // Omitted/blank fingerprint (manual ↻ force-refresh, ADR-0016) bypasses cachedPlants and
+  // recomputes from plantsValues so manual Sheet edits self-heal both caches
+  const editedPlants = [
+    PLANTS_HEADER,
+    ['31011', 'Acacia pycnantha', 'Tree', 'Full sun', 7, 0, 0, 0, true, false, false],
+  ];
+  const forceRefresh = planPlantListSync(
+    {},
+    { plantsValues: editedPlants, cachedFingerprint: fp, cachedPlants: parsed },
+  );
+  assert.strictEqual(forceRefresh.response.unchanged, false);
+  assert.strictEqual(forceRefresh.response.plants[0].potsInNursery, 7);
+  assert.notStrictEqual(forceRefresh.response.plantListFingerprint, fp);
+  assert.strictEqual(forceRefresh.cacheFingerprint, forceRefresh.response.plantListFingerprint);
+  assert.deepStrictEqual(forceRefresh.cachePlants, forceRefresh.response.plants);
+
+  // Stock-mutating sale recomputes and returns cachePlants to warm DocumentCache
+  const sale = planPlantListSync(
+    { plantListFingerprint: fp, sales: { rows: [salesSyncRow('07-5', '31011', 1)] } },
+    { plantsValues: plants, cachedFingerprint: fp, cachedPlants: parsed },
+  );
+  assert.strictEqual(sale.response.unchanged, false);
+  assert.ok(sale.cacheFingerprint && sale.cacheFingerprint !== fp);
+  assert.ok(Array.isArray(sale.cachePlants));
+  assert.strictEqual(sale.cachePlants[0].potsInNursery, 9);
+});
+
+test('planPlantListSync omits zero-stock rows from Plants and drops rows sold down to zero', () => {
+  const plants = [
+    PLANTS_HEADER,
+    ['100', 'Old Sold Out', 'Tree', 'Sun', 0, 0, 0, 0, false, false, false],
+    ['31011', 'Acacia pycnantha', 'Tree', 'Full sun', 2, 0, 0, 0, true, false, false],
+  ];
+  const fp = computePlantListFingerprint(parseDevicePlants(plants));
+
+  // Unchanged zero-stock row does not appear in full pull
+  const fullPull = planPlantListSync({}, { plantsValues: plants, cachedFingerprint: fp });
+  assert.deepStrictEqual(fullPull.response.plants.map((p) => p.accession), ['31011']);
+  assert.strictEqual(fullPull.response.count, 1);
+
+  // Selling the last 2 pots predicts 0 stock and removes 31011 from device list
+  const sellOut = planPlantListSync(
+    { plantListFingerprint: fp, sales: { rows: [salesSyncRow('07-9', '31011', 2)] } },
+    { plantsValues: plants, cachedFingerprint: fp },
+  );
+  assert.strictEqual(sellOut.response.unchanged, false);
+  assert.deepStrictEqual(sellOut.response.plants, []);
+  assert.strictEqual(sellOut.response.count, 0);
+  assert.notStrictEqual(sellOut.response.plantListFingerprint, fp);
+});
+
+test('planPlantChunkSync validates range and empty header', () => {
+  assert.ok(planPlantChunkSync([], [], [], [], 0, 500).error);
+  assert.ok(planPlantChunkSync([], [], ['Ac Number'], [], 500, 500).error);
+  assert.ok(planPlantChunkSync([], [], ['Ac Number'], [], 600, 500).error);
+  assert.ok(planPlantChunkSync([], [], ['Ac Number'], [], 'abc', 500).error);
+});
+
+test('planPlantChunkSync handles empty sheet and sorted slice operations', () => {
+  const hdr = ['Ac Number', 'Genus', 'PotsInNursery'];
+
+  // Empty sheet + rows
+  const emptyPlan = planPlantChunkSync([], [], hdr, [['520', 'B', 0], ['505', 'A', 1]], 500, 1000);
+  assert.strictEqual(emptyPlan.mode, 'slice');
+  assert.strictEqual(emptyPlan.startIndex, 0);
+  assert.strictEqual(emptyPlan.deleteCount, 0);
+  assert.strictEqual(emptyPlan.isTail, true);
+  assert.strictEqual(emptyPlan.headerChanged, true);
+  assert.deepStrictEqual(emptyPlan.rows.map((r) => r[0]), ['505', '520']);
+
+  // In-place same-count replace in the middle
+  const samePlan = planPlantChunkSync(
+    hdr, ['10', '505', '600', '1200'],
+    hdr, [['505', 'A', 0], ['600', 'B', 2], ['9999', 'OutOfRange', 1]],
+    500, 1000,
+  );
+  assert.strictEqual(samePlan.mode, 'slice');
+  assert.strictEqual(samePlan.startIndex, 1);
+  assert.strictEqual(samePlan.deleteCount, 2);
+  assert.strictEqual(samePlan.isTail, false);
+  assert.strictEqual(samePlan.headerChanged, false);
+  assert.deepStrictEqual(samePlan.rows.map((r) => r[0]), ['505', '600']);
+
+  // Insert into middle gap (no existing rows in [500, 1000))
+  const gapPlan = planPlantChunkSync(
+    hdr, ['10', '20', '1200', '1300'],
+    hdr, [['505', 'A', 0]],
+    500, 1000,
+  );
+  assert.strictEqual(gapPlan.mode, 'slice');
+  assert.strictEqual(gapPlan.startIndex, 2);
+  assert.strictEqual(gapPlan.deleteCount, 0);
+  assert.strictEqual(gapPlan.isTail, false);
+
+  // Append at tail
+  const tailAppend = planPlantChunkSync(
+    hdr, ['10', '20'],
+    hdr, [['505', 'A', 0]],
+    500, 1000,
+  );
+  assert.strictEqual(tailAppend.mode, 'slice');
+  assert.strictEqual(tailAppend.startIndex, 2);
+  assert.strictEqual(tailAppend.deleteCount, 0);
+  assert.strictEqual(tailAppend.isTail, true);
+
+  // Delete entire tail bucket
+  const tailDelete = planPlantChunkSync(
+    hdr, ['10', '505', '600'],
+    hdr, [],
+    500, 1000,
+  );
+  assert.strictEqual(tailDelete.mode, 'slice');
+  assert.strictEqual(tailDelete.startIndex, 1);
+  assert.strictEqual(tailDelete.deleteCount, 2);
+  assert.strictEqual(tailDelete.isTail, true);
+  assert.deepStrictEqual(tailDelete.rows, []);
+});
+
+test('planPlantChunkSync triggers rebuild on unsorted sheet or changed header, and mergePlantChunkFull self-heals', () => {
+  const hdr = ['Ac Number', 'Genus', 'PotsInNursery'];
+  const unsortedPlan = planPlantChunkSync(
+    hdr, ['1200', '10', '505'],
+    hdr, [['510', 'New', 0]],
+    500, 1000,
+  );
+  assert.strictEqual(unsortedPlan.mode, 'rebuild');
+
+  const merged = mergePlantChunkFull(
+    [hdr, ['1200', 'Z', 1], ['10', 'A', 0], ['505', 'Old', 2]],
+    hdr,
+    unsortedPlan.rows,
+    500,
+    1000,
+  );
+  assert.deepStrictEqual(merged.rows, [
+    ['10', 'A', 0],
+    ['510', 'New', 0],
+    ['1200', 'Z', 1],
+  ]);
+
+  // Header change remaps kept columns and sorts cleanly
+  const newHdr = ['Ac Number', 'Genus', 'Species', 'PotsInNursery'];
+  const headerPlan = planPlantChunkSync(hdr, ['10', '505'], newHdr, [['510', 'New', 'sp', 0]], 500, 1000);
+  assert.strictEqual(headerPlan.mode, 'rebuild');
+  const remapped = mergePlantChunkFull(
+    [hdr, ['10', 'A', 3], ['505', 'Old', 2]],
+    newHdr,
+    headerPlan.rows,
+    500,
+    1000,
+  );
+  assert.deepStrictEqual(remapped.header, newHdr);
+  assert.deepStrictEqual(remapped.rows, [
+    ['10', 'A', '', 3],
+    ['510', 'New', 'sp', 0],
+  ]);
+});
+
+test('rowStr and parseDevicePlants treat JSON null cells the same as empty sheet cells', () => {
+  assert.strictEqual(rowStr([null, undefined, '  ok  '], 0), '');
+  assert.strictEqual(rowStr([null, undefined, '  ok  '], 1), '');
+  assert.strictEqual(rowStr([null, undefined, '  ok  '], 2), 'ok');
+
+  const hdr = [
+    'Ac Number', 'Genus', 'Species', 'Cultivar', 'Common Name',
+    'Plant Type', 'Sun/Shade', 'PotsInNursery', 'TubesInNursery',
+    'MiscInNursery', 'StockInNursery', 'PotsForSale', 'TubesForSale', 'MiscForSale',
+  ];
+  const fromJson = [
+    hdr,
+    [8250, 'Rhododendron', 'dielsianum', null, null, 'Rhododendron', 'Sun', 0, 0, 0, 1, false, false, false],
+    [null, 'Ignored', 'row', null, null, null, null, 1, 0, 0, 0, false, false, false],
+  ];
+  const fromSheet = [
+    hdr,
+    ['8250', 'Rhododendron', 'dielsianum', '', '', 'Rhododendron', 'Sun', 0, 0, 0, 1, false, false, false],
+    ['', 'Ignored', 'row', '', '', '', '', 1, 0, 0, 0, false, false, false],
+  ];
+
+  const parsedJson = parseDevicePlants(fromJson);
+  const parsedSheet = parseDevicePlants(fromSheet);
+  assert.strictEqual(parsedJson.length, 1);
+  assert.strictEqual(parsedJson[0].cultivar, '');
+  assert.strictEqual(parsedJson[0].commonName, '');
+  assert.deepStrictEqual(parsedJson, parsedSheet);
+  assert.strictEqual(
+    computePlantListFingerprint(parsedJson),
+    computePlantListFingerprint(parsedSheet),
+  );
 });

@@ -123,7 +123,9 @@ function emptyToNull(v) {
 }
 
 function rowStr(row, idx) {
-  return idx >= 0 ? String(row[idx]).trim() : '';
+  if (idx < 0) return '';
+  var v = row[idx];
+  return (v === undefined || v === null) ? '' : String(v).trim();
 }
 
 /**
@@ -260,7 +262,7 @@ function parsePlants(values) {
   var out = [];
   for (var r = 1; r < values.length; r++) {
     var row = values[r];
-    var accession = iAcc >= 0 ? String(row[iAcc]).trim() : '';
+    var accession = rowStr(row, iAcc);
     if (!accession) continue;
     out.push({
       accession: accession,
@@ -281,6 +283,160 @@ function parsePlants(values) {
     });
   }
   return out;
+}
+
+/** Columns needed by device plant sync (`parseDevicePlants` + `predictStockUpdates`). */
+var DEVICE_PLANT_COLUMNS = [
+  'accession', 'ac number', 'name',
+  'genus', 'species', 'cultivar', 'common name',
+  'group', 'plant type', 'light', 'sun/shade',
+  'potsinnursery', 'tubesinnursery', 'miscinnursery', 'stockinnursery',
+  'potsforsale', 'tubesforsale', 'miscforsale',
+];
+
+/** Nursery stock columns used to test whether a Plants row is in stock. */
+var STOCK_COUNT_COLUMNS = [
+  'potsinnursery', 'tubesinnursery', 'miscinnursery', 'stockinnursery',
+];
+
+/** True when a Plants header includes at least one nursery stock count column. */
+function hasStockColumns(header) {
+  for (var i = 0; i < STOCK_COUNT_COLUMNS.length; i++) {
+    if (headerColIndex(header, STOCK_COUNT_COLUMNS[i]) >= 0) return true;
+  }
+  return false;
+}
+
+/** True when a parsed plant object has total nursery stock > 0. */
+function isPlantInStock(plant) {
+  if (!plant) return false;
+  return (Number(plant.potsInNursery) || 0) +
+    (Number(plant.tubesInNursery) || 0) +
+    (Number(plant.miscInNursery) || 0) +
+    (Number(plant.stockInNursery) || 0) > 0;
+}
+
+/**
+ * Parse the Plants sheet for Android devices: when stock columns exist, filter to stock > 0
+ * (pots + tubes + misc + stock > 0) so devices only sync in-stock accessions even when the Sheet
+ * mirrors the full Access catalogue including zero-stock rows. Legacy sheets without stock columns
+ * return all rows unchanged.
+ */
+function parseDevicePlants(values) {
+  var all = parsePlants(values);
+  if (!values || values.length === 0 || !hasStockColumns(values[0])) return all;
+  return all.filter(isPlantInStock);
+}
+
+/**
+ * Filter raw sheet `rows` (aligned to `header`) down to in-stock rows only
+ * (`PotsInNursery + TubesInNursery + MiscInNursery + StockInNursery > 0`).
+ * Used to keep the in-stock "Plants" sheet (reports + device sync) in lockstep with "AllPlants".
+ * Legacy sheets without stock columns return all rows unchanged.
+ */
+function filterInStockRows(header, rows) {
+  if (!rows || rows.length === 0) return [];
+  if (!hasStockColumns(header)) return rows.slice();
+  var iPots = headerColIndex(header, 'potsinnursery');
+  var iTubes = headerColIndex(header, 'tubesinnursery');
+  var iMisc = headerColIndex(header, 'miscinnursery');
+  var iStock = headerColIndex(header, 'stockinnursery');
+  var out = [];
+  for (var r = 0; r < rows.length; r++) {
+    var row = rows[r];
+    if (rowNum(row, iPots) + rowNum(row, iTubes) + rowNum(row, iMisc) + rowNum(row, iStock) > 0) {
+      out.push(row);
+    }
+  }
+  return out;
+}
+
+/**
+ * True when any data row in `rows` (aligned to `header`) has nursery stock > 0, or when stock
+ * columns are absent (legacy sheet).
+ */
+function rowsHaveInStock(header, rows) {
+  if (!rows || rows.length === 0) return false;
+  if (!hasStockColumns(header)) return true;
+  var iPots = headerColIndex(header, 'potsinnursery');
+  var iTubes = headerColIndex(header, 'tubesinnursery');
+  var iMisc = headerColIndex(header, 'miscinnursery');
+  var iStock = headerColIndex(header, 'stockinnursery');
+  for (var r = 0; r < rows.length; r++) {
+    var row = rows[r];
+    if (rowNum(row, iPots) + rowNum(row, iTubes) + rowNum(row, iMisc) + rowNum(row, iStock) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Given a full header row and a list of wanted column names (case-insensitive), return contiguous
+ * 0-based column spans `{ startCol, width }`. Optional `maxGap` (default 0) bridges up to `maxGap`
+ * unwanted columns between two wanted columns to reduce Apps Script `getRange()` RPCs without
+ * pulling distant heavy columns like Description or Cultivation Notes.
+ */
+function selectColumnSpans(header, wantedLowerNames, maxGap) {
+  if (!header || !header.length || !wantedLowerNames || !wantedLowerNames.length) return [];
+  var gap = (typeof maxGap === 'number' && maxGap > 0) ? Math.floor(maxGap) : 0;
+  var wanted = Object.create(null);
+  for (var w = 0; w < wantedLowerNames.length; w++) {
+    wanted[String(wantedLowerNames[w]).trim().toLowerCase()] = true;
+  }
+  var indices = [];
+  for (var c = 0; c < header.length; c++) {
+    var name = String(header[c] === undefined || header[c] === null ? '' : header[c]).trim().toLowerCase();
+    if (wanted[name]) indices.push(c);
+  }
+  if (!indices.length) return [];
+  var spans = [];
+  var start = indices[0];
+  var end = indices[0];
+  for (var i = 1; i < indices.length; i++) {
+    if (indices[i] - end - 1 <= gap) {
+      end = indices[i];
+    } else {
+      spans.push({ startCol: start, width: end - start + 1 });
+      start = indices[i];
+      end = indices[i];
+    }
+  }
+  spans.push({ startCol: start, width: end - start + 1 });
+  return spans;
+}
+
+/** Max characters per CacheService entry (GAS hard limit is 100 KB UTF-8). */
+var DEVICE_PLANTS_CACHE_CHUNK_LEN = 80000;
+
+/** Split a serialized JSON string into fixed-size chunks for Apps Script CacheService. */
+function splitCacheChunks(str, maxChunkLen) {
+  var s = String(str === undefined || str === null ? '' : str);
+  var size = (typeof maxChunkLen === 'number' && maxChunkLen > 0)
+    ? Math.floor(maxChunkLen)
+    : DEVICE_PLANTS_CACHE_CHUNK_LEN;
+  if (!s.length) return [];
+  var out = [];
+  for (var i = 0; i < s.length; i += size) {
+    out.push(s.slice(i, i + size));
+  }
+  return out;
+}
+
+/**
+ * Reassemble `count` cache chunks from `map` (`prefix + '0' .. prefix + (count-1)`).
+ * Returns null if any chunk is missing (partial eviction → fall back to sheet read).
+ */
+function joinCacheChunks(map, prefix, count) {
+  if (!map || typeof count !== 'number' || count < 0) return null;
+  if (count === 0) return '';
+  var parts = new Array(count);
+  for (var i = 0; i < count; i++) {
+    var v = map[prefix + i];
+    if (typeof v !== 'string') return null;
+    parts[i] = v;
+  }
+  return parts.join('');
 }
 
 /**
@@ -410,6 +566,222 @@ function planPlantReplace(header, rows) {
   });
 
   return { header: header, rows: order.map(function (k) { return byKey[k]; }) };
+}
+
+/** Parse an accession value as a finite number, or NaN when blank/non-numeric. */
+function parseNumericAccession(val) {
+  if (val === undefined || val === null) return NaN;
+  var s = String(val).trim();
+  if (!s) return NaN;
+  var n = Number(s);
+  return isFinite(n) ? n : NaN;
+}
+
+/** True when finite numeric accession `n` falls inside `[fromAc, toAc)` (null = unbounded). */
+function inAcRange(n, fromAc, toAc) {
+  if (isNaN(n)) return false;
+  if (fromAc !== null && n < fromAc) return false;
+  if (toAc !== null && n >= toAc) return false;
+  return true;
+}
+
+function parseBound_(val) {
+  if (val === undefined || val === null || val === '') return null;
+  var n = Number(val);
+  return isFinite(n) ? n : NaN;
+}
+
+function headersEqual_(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (String(a[i]).trim().toLowerCase() !== String(b[i]).trim().toLowerCase()) return false;
+  }
+  return true;
+}
+
+/**
+ * Plan a range-scoped chunk replace `[fromAc, toAc)` on the "Plants" sheet.
+ *
+ * When existing rows are already sorted by numeric `Ac Number` (the normal steady state), returns
+ * `{ mode: 'slice', startIndex, deleteCount, isTail, headerChanged, header, rows }` so Apps Script
+ * only touches the contiguous slice for this bucket (in-place `setValues` when row count didn't
+ * change). When existing rows are unsorted or non-numeric (e.g. a human sorted the tab by Name),
+ * returns `{ mode: 'rebuild', ... }` so the caller self-heals the sheet via `mergePlantChunkFull`.
+ *
+ * Incoming rows are cleaned via `planPlantReplace`, filtered to `[fromAc, toAc)`, and sorted
+ * numerically by `Ac Number`.
+ */
+function planPlantChunkSync(existingHeader, existingAccessions, incomingHeader, incomingRows, fromAc, toAc) {
+  if (!incomingHeader || incomingHeader.length === 0) {
+    return { error: 'Empty header' };
+  }
+  if (!Array.isArray(incomingRows)) {
+    return { error: 'Missing rows' };
+  }
+  var lo = parseBound_(fromAc);
+  var hi = parseBound_(toAc);
+  if ((lo !== null && isNaN(lo)) || (hi !== null && isNaN(hi))) {
+    return { error: 'Invalid chunk range' };
+  }
+  if (lo !== null && hi !== null && lo >= hi) {
+    return { error: 'Invalid chunk range' };
+  }
+
+  var cleaned = planPlantReplace(incomingHeader, incomingRows);
+  var accCol = accessionColIndex(cleaned.header);
+  if (accCol < 0) accCol = 0;
+
+  var rows = [];
+  for (var i = 0; i < cleaned.rows.length; i++) {
+    var row = cleaned.rows[i];
+    var num = parseNumericAccession(row[accCol]);
+    if (!inAcRange(num, lo, hi)) continue;
+    rows.push({ num: num, row: row });
+  }
+  rows.sort(function (a, b) { return a.num - b.num; });
+  var sortedRows = rows.map(function (x) { return x.row; });
+
+  var existing = existingAccessions || [];
+  var headerChanged = !headersEqual_(existingHeader, cleaned.header);
+  if (!existingHeader || existingHeader.length === 0 || existing.length === 0) {
+    return {
+      mode: 'slice',
+      startIndex: 0,
+      deleteCount: 0,
+      isTail: true,
+      headerChanged: headerChanged,
+      header: cleaned.header,
+      rows: sortedRows,
+      fromAc: lo,
+      toAc: hi,
+    };
+  }
+
+  if (headerChanged) {
+    return {
+      mode: 'rebuild',
+      headerChanged: true,
+      header: cleaned.header,
+      rows: sortedRows,
+      fromAc: lo,
+      toAc: hi,
+    };
+  }
+
+  var sorted = true;
+  var prev = -Infinity;
+  var firstInRange = -1;
+  var lastInRange = -1;
+  var insertAt = existing.length;
+  var insertFound = false;
+
+  for (var r = 0; r < existing.length; r++) {
+    var n = parseNumericAccession(existing[r]);
+    if (isNaN(n) || n < prev) {
+      sorted = false;
+      break;
+    }
+    prev = n;
+    if (inAcRange(n, lo, hi)) {
+      if (firstInRange < 0) firstInRange = r;
+      lastInRange = r;
+    } else if (!insertFound && (lo === null || n >= lo)) {
+      insertAt = r;
+      insertFound = true;
+    }
+  }
+
+  if (!sorted) {
+    return {
+      mode: 'rebuild',
+      headerChanged: headerChanged,
+      header: cleaned.header,
+      rows: sortedRows,
+      fromAc: lo,
+      toAc: hi,
+    };
+  }
+
+  var startIndex = firstInRange >= 0 ? firstInRange : insertAt;
+  var deleteCount = firstInRange >= 0 ? (lastInRange - firstInRange + 1) : 0;
+  var isTail = (startIndex + deleteCount === existing.length);
+
+  return {
+    mode: 'slice',
+    startIndex: startIndex,
+    deleteCount: deleteCount,
+    isTail: isTail,
+    headerChanged: headerChanged,
+    header: cleaned.header,
+    rows: sortedRows,
+    fromAc: lo,
+    toAc: hi,
+  };
+}
+
+/**
+ * Fallback merge for `syncPlantsChunk` when the existing Plants sheet is unsorted or has a
+ * different column layout: removes existing rows inside `[fromAc, toAc)`, maps kept rows onto
+ * `incomingHeader` by column name, merges `sortedIncomingRows`, and sorts all numeric rows by
+ * `Ac Number` ascending (non-numeric rows preserved at the end).
+ */
+function mergePlantChunkFull(existingValues, incomingHeader, sortedIncomingRows, fromAc, toAc) {
+  var lo = parseBound_(fromAc);
+  var hi = parseBound_(toAc);
+  var header = incomingHeader || [];
+  var outAccCol = accessionColIndex(header);
+  if (outAccCol < 0) outAccCol = 0;
+
+  var numericItems = [];
+  var nonNumericRows = [];
+
+  if (existingValues && existingValues.length > 1) {
+    var oldHeader = existingValues[0];
+    var oldAccCol = accessionColIndex(oldHeader);
+    if (oldAccCol < 0) oldAccCol = 0;
+    var sameHeader = headersEqual_(oldHeader, header);
+    var colMap = null;
+    if (!sameHeader) {
+      colMap = header.map(function (h) {
+        return headerColIndex(oldHeader, String(h).trim().toLowerCase());
+      });
+    }
+    for (var r = 1; r < existingValues.length; r++) {
+      var rawRow = existingValues[r];
+      var acc = rawRow[oldAccCol];
+      if (String(acc === undefined || acc === null ? '' : acc).trim() === '') continue;
+      var num = parseNumericAccession(acc);
+      if (inAcRange(num, lo, hi)) continue;
+      var mapped;
+      if (sameHeader) {
+        mapped = rawRow.slice(0, header.length);
+        while (mapped.length < header.length) mapped.push('');
+      } else {
+        mapped = colMap.map(function (idx) { return idx >= 0 ? rawRow[idx] : ''; });
+      }
+      if (isNaN(num)) {
+        nonNumericRows.push(mapped);
+      } else {
+        numericItems.push({ num: num, row: mapped });
+      }
+    }
+  }
+
+  for (var i = 0; i < (sortedIncomingRows || []).length; i++) {
+    var inRow = sortedIncomingRows[i];
+    var inNum = parseNumericAccession(inRow[outAccCol]);
+    if (isNaN(inNum)) {
+      nonNumericRows.push(inRow);
+    } else {
+      numericItems.push({ num: inNum, row: inRow });
+    }
+  }
+
+  numericItems.sort(function (a, b) { return a.num - b.num; });
+  return {
+    header: header,
+    rows: numericItems.map(function (x) { return x.row; }).concat(nonNumericRows),
+  };
 }
 
 /** Index of a named column in a sheet header row (trimmed, case-insensitive), or -1 if absent. */
@@ -1197,25 +1569,35 @@ function planPlantListSync(body, state) {
     }
   }
 
+  var reqFp = String(body.plantListFingerprint == null ? '' : body.plantListFingerprint).trim();
   var cached = String(state.cachedFingerprint == null ? '' : state.cachedFingerprint).trim();
   var plants = null;
   var fingerprint = cached;
-  var recomputed = plantsMutated || !plantListFingerprintMatches(body.plantListFingerprint, cached);
-  if (recomputed) {
-    plants = parsePlants(plantsValues);
-    fingerprint = computePlantListFingerprint(plants);
-  }
+  var useCachedPlants = !plantsMutated && reqFp !== '' && cached !== '' && Array.isArray(state.cachedPlants);
+  var matchesCached = !plantsMutated && plantListFingerprintMatches(reqFp, cached);
+  var recomputed = false;
 
-  response.plantListFingerprint = fingerprint;
-  if (plantListFingerprintMatches(body.plantListFingerprint, fingerprint)) {
+  if (matchesCached) {
+    response.plantListFingerprint = cached;
     response.unchanged = true;
-  } else {
-    if (!plants) plants = parsePlants(plantsValues);
-    if (!recomputed) fingerprint = computePlantListFingerprint(plants);
+  } else if (useCachedPlants) {
+    plants = state.cachedPlants;
     response.unchanged = false;
-    response.plantListFingerprint = fingerprint;
+    response.plantListFingerprint = cached;
     response.plants = plants;
     response.count = plants.length;
+  } else {
+    recomputed = true;
+    plants = parseDevicePlants(plantsValues);
+    fingerprint = computePlantListFingerprint(plants);
+    response.plantListFingerprint = fingerprint;
+    if (plantListFingerprintMatches(body.plantListFingerprint, fingerprint)) {
+      response.unchanged = true;
+    } else {
+      response.unchanged = false;
+      response.plants = plants;
+      response.count = plants.length;
+    }
   }
 
   return {
@@ -1224,6 +1606,7 @@ function planPlantListSync(body, state) {
     stockUpdates: stockUpdates,
     stampPlantList: !response.unchanged,
     cacheFingerprint: recomputed ? fingerprint : null,
+    cachePlants: recomputed ? plants : null,
   };
 }
 
@@ -1231,7 +1614,12 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     isAuthorized, isDeviceBoundAction, DEVICE_BOUND_ACTIONS, planDeviceAuthorization,
     emptyToNull, rowStr, rowNum, composePlantName, isUnknownPlantName,
-    pickPlantEnrichment, PLANT_ENRICHMENT_FIELDS, parsePlants, filterNewRows, planPlantReplace,
+    pickPlantEnrichment, PLANT_ENRICHMENT_FIELDS, parsePlants, parseDevicePlants,
+    hasStockColumns, isPlantInStock, filterInStockRows, rowsHaveInStock,
+    DEVICE_PLANT_COLUMNS, STOCK_COUNT_COLUMNS, selectColumnSpans,
+    DEVICE_PLANTS_CACHE_CHUNK_LEN, splitCacheChunks, joinCacheChunks,
+    parseNumericAccession, inAcRange, planPlantChunkSync, mergePlantChunkFull,
+    filterNewRows, planPlantReplace,
     accessionColIndex, headerColIndex, salesColIndex, salesRowKey,
     selectPendingSales, resolveSalesMarks,
     ensureSyncStatusColumn, SYNC_STATUS_HISTORY_HEADER, buildSyncStatusHistoryRow,

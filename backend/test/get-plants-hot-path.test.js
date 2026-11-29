@@ -67,3 +67,15 @@ test('handlePlantListSync_ device-auths inside its single document lock', () => 
   assert.match(body, /requireDeviceAuthorization_/);
   assert.doesNotMatch(body, /handleAppendSales_|handleGetPlants_/);
 });
+
+test('handleSyncPlantsChunk_ writes full catalogue to AllPlants and keeps Plants in-stock only', () => {
+  const body = functionBody('handleSyncPlantsChunk_');
+  assert.match(body, /getSheetByName\('AllPlants'\)/);
+  assert.match(body, /getSheetByName\('Plants'\)/);
+  assert.match(body, /filterInStockRows\(/);
+  assert.doesNotMatch(
+    code,
+    /getRange\([^)]*\)\.clearContents\(/,
+    'Apps Script Range only has clearContent() (singular), not clearContents()',
+  );
+});
