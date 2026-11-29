@@ -6,9 +6,10 @@ not obvious from the code. Implementation details live in `AGENTS.md` and `docs/
 ## Language
 
 **Accession**:
-A single batch of a plant in the nursery, identified by a unique number that is also encoded in
-its Code 128 barcode. The accession *is* the barcode — there is no separate barcode field. The plant
-sheet has no price column; unit price is keyed at sale on the line item only.
+A single batch of a plant in the nursery, identified by a unique numeric identifier (`Ac Number` in
+Access) that is also encoded in its Code 128 barcode. The accession *is* the barcode — there is no
+separate barcode field. The plant sheet has no price column; unit price is keyed at sale on the line
+item only.
 _Avoid_: SKU, item code, barcode (as a distinct concept)
 
 **Unknown scan**:
@@ -113,18 +114,17 @@ The single device↔Sheets round trip: export the sync queue, then import the pl
 _Avoid_: export now, update plant list (as separate one-way actions), full sync (ambiguous)
 
 **Full mirror**:
-Rewriting the device's local plant cache in one go from the Sheet's in-stock `Plants` tab (see
-ADR-0005 and ADR-0019). Access mirrors the complete catalogue (all stock levels) into `AllPlants`
-in fixed 500-accession chunks via `syncPlantsChunk` (ADR-0019), and Apps Script keeps `Plants`
-in lockstep with in-stock rows only (`stock > 0`) for both nursery reports and device sync,
-superseding the earlier full-rewrite `replacePlants` push.
+Wholesale replacement of the device's local plant cache from the Sheet's in-stock `Plants` tab
+(see ADR-0005). In Google Sheets, `AllPlants` mirrors the complete Access catalogue (including
+zero-stock batches) while `Plants` stays stock-gated to in-stock batches for nursery reports and
+devices (see ADR-0019).
 _Avoid_: upsert, plant delta (on the device)
 
 **Plant-list fingerprint**:
 Opaque string identifying the current plant list as returned by `plantListSync` / `getPlants`
 (parsed plant objects). The server computes and caches it; the device only stores and echoes it on
 conditional import so an unchanged list skips download and local replace. See ADR-0016 and ADR-0018.
-_Avoid_: consistent hashing, etag, LastHash (Access push change-detection — different path)
+_Avoid_: consistent hashing, etag, bucket hash (Access push change-detection — different path)
 
 **Export header**:
 The ordered column list for a Sheet tab (`Export.HEADER` for Sales, `CullExport.HEADER` for Culls,

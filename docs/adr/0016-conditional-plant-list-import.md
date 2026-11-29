@@ -16,3 +16,5 @@ Gate plant-list download and local replace on a **plant-list fingerprint**: an o
 ## Consequences
 
 Ticker syncs stay cheap when the catalogue is stable. Manual ↻ always re-downloads. Manual Sheet edits that bypass Access/`replacePlants` can leave the Script Properties cache stale until the next full pull or write path refreshes it — volunteers force-refresh when they need a guaranteed fresh list.
+
+> **Updated by [ADR-0019](./0019-chunked-all-plants-sync.md):** Access pushes via `syncPlantsChunk` refresh the cached fingerprint only when `Plants` changes (skipping zero-stock-only chunks). Apps Script also caches parsed in-stock plants in `DocumentCache` keyed by fingerprint for stale non-blank pulls; omitted-fingerprint requests (manual ↻ or empty local cache) bypass `DocumentCache` and read `Plants` fresh so manual Sheet edits still self-heal.

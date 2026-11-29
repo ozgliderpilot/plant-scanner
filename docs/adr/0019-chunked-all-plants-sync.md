@@ -1,59 +1,59 @@
-# Chunked all-plants Access→Sheet sync (`syncPlantsChunk`)
+# Chunked `AllPlants` sync with script-maintained in-stock `Plants`
 
 ## Context
 
 ADR-0005 synced only in-stock batches (`stock > 0`) from Access into `Plants` via a single
-full-table `replacePlants` POST. Nursery reconciliation also needs zero-stock and historical
-accessions (~24k batches × 43 columns, >1M cells) in Google Sheets, which is too large to
-serialize, upload, and rewrite wholesale on every sync. At the same time, existing Google Sheets
-reports read `Plants` assuming **in-stock plants only**, and Android devices must keep receiving
-only in-stock accessions quickly without reading 24k rows or heavy text columns (`Description`,
-`Cultivation Notes`).
+full-table `replacePlants` rewrite. Nursery reconciliation also needs zero-stock and historical
+batches (~24k rows × 43 columns) in Google Sheets, which is too large to serialize and rewrite
+wholesale on every Access sync. At the same time, existing Google Sheets reports read `Plants`
+assuming **in-stock plants only**, and Android devices need fast stock-gated syncs.
 
 ## Decision
 
-Split the Sheet into two tabs (`AllPlants` + `Plants`) maintained by Apps Script:
+Split the Sheet into two tabs maintained by Apps Script and switch Access→Sheet plant uploads to
+diff-only range chunks:
 
-- **Access→Sheet (`syncPlantsChunk`):** `qryPlantsExport` exports all non-null `Ac Number` rows
-  (in-stock and zero-stock) ordered by `Ac Number`. `modPlantSync.bas` scans in bulk via
-  `GetRows(500)`, groups into fixed 500-accession buckets `[bucket * 500, (bucket + 1) * 500)`,
-  hashes raw values locally against `tblPlantBucketHashes`, and skips unchanged buckets with zero
-  JSON serialization and zero HTTP calls. Changed buckets POST `syncPlantsChunk` one at a time,
-  saving each hash only on a confirmed `ok: true` response and aborting on first error so initial
-  backfill or interruptions resume cleanly. Access uses a 120s HTTP receive timeout (`T_RECEIVE`) to
-  outlast the 30s Apps Script document lock and rare full-sheet self-heal rebuilds (~75s on ~24k
-  rows). Sync runs on Access launch (`Form_Load`) and via the manual "Sync now" button (bucket-hash-
-  gated; `ForceSyncAllPlants` clears hashes for an admin full re-upload).
-- **Apps Script (`handleSyncPlantsChunk_`):**
-  - Writes the full chunk (in-stock and zero-stock) to **`AllPlants`** by replacing only the
-    contiguous `[fromAc, toAc)` slice in place when sorted by numeric `Ac Number`, falling back to
-    a full merge-and-sort (`rebuild`) to self-heal manual re-sorts or header changes.
-  - Keeps **`Plants`** in lockstep as plain values containing **in-stock rows only**
-    (`PotsInNursery + TubesInNursery + MiscInNursery + StockInNursery > 0`, `filterInStockRows`),
-    using the same sorted `[fromAc, toAc)` slice replace (or rebuilding `Plants` from `AllPlants`
-    if `Plants` was cleared/deleted). Plain values are preferred over a Sheets `=FILTER` formula so
-    zero-stock chunks never trigger 1M-cell recalculations, column reordering cannot break
-    hardcoded letters, and stray edits cannot `#REF!` the whole tab.
-  - Zero-stock chunks that do not touch `Plants` skip both `Plants` writes and fingerprint refresh.
-  - `replacePlants` remains for backwards compatibility during rollout.
-- **Sheet→device (`plantListSync` / `getPlants`):** reads the smaller in-stock **`Plants`** tab
-  (~1,800 rows), projects only lightweight device column spans (`readDevicePlantValues_`), filters
-  `stock > 0` (`parseDevicePlants`, dropping transiently zeroed predicted-stock rows immediately),
-  and caches the parsed list in chunked `DocumentCache` (6h TTL) keyed by `plantListFingerprint`:
-  - Matching fingerprint with no stock-mutating queues (including `printLabels`-only) skips reading
-    `Plants` completely (`unchanged: true`).
-  - Stale non-blank fingerprint serves directly from `DocumentCache` when warm.
-  - Omitted/blank fingerprint (manual ↻ force-refresh or empty device cache, ADR-0016) bypasses
-    `DocumentCache`, reads `Plants` fresh, and refreshes both the cached fingerprint and
-    `DocumentCache` so manual Sheet edits self-heal.
+- **Fixed numeric chunks into `AllPlants` (`syncPlantsChunk`):** Access hashes batches locally per
+  fixed numeric `[fromAc, toAc)` bucket (relying on the domain invariant that Access `Ac Number` is
+  strictly numeric — no non-numeric overflow path is needed) and uploads only changed buckets one at
+  a time. Each bucket's local hash is saved only after a confirmed `ok` response, aborting on first
+  error so initial backfill or network drops resume cleanly. Apps Script replaces only the
+  contiguous `[fromAc, toAc)` slice in place when sorted, falling back to a full merge-and-sort
+  (`rebuild`) to self-heal manual re-sorts or header changes.
+- **Script-maintained plain-value `Plants` tab:** On every `syncPlantsChunk`, Apps Script keeps
+  `Plants` in lockstep with **in-stock rows only** (`PotsInNursery + TubesInNursery + MiscInNursery
+  + StockInNursery > 0`) using the same sorted `[fromAc, toAc)` slice replace (or rebuilding
+  `Plants` from `AllPlants` if `Plants` was cleared/deleted). Zero-stock chunks that do not touch
+  `Plants` skip both `Plants` writes and device fingerprint refreshes.
+- **Ownership boundary for predicted stock:** `AllPlants` is written exclusively by Access
+  (`syncPlantsChunk`). Device predicted-stock mutations (sales, culls, repots) continue to update
+  `Plants` only, leaving transiently zeroed rows on `Plants` until Access reverse-sync +
+  `syncPlantsChunk` reconciles both tabs (while `parseDevicePlants` hides zero-stock rows from
+  devices immediately).
+- **Device sync & rollout compatibility:** Device sync (`plantListSync` / `getPlants`) reads only
+  the in-stock `Plants` tab with column-span projection (skipping heavy text columns) and chunked
+  `DocumentCache` keyed by `plantListFingerprint`; omitted-fingerprint pulls (manual ↻) bypass
+  `DocumentCache` per ADR-0016. Legacy `replacePlants` remains in `Code.gs` only as rollout-time
+  compatibility (writing `Plants` only, never `AllPlants`) and can be removed once Access is
+  upgraded.
+
+## Considered Options
+
+- **Single `Plants` tab holding all ~24k rows (filtered on device reads):** Rejected because
+  existing Google Sheets reports assume `Plants` contains in-stock rows only, and reading ~24k rows
+  made cold-cache device pulls and in-stock fingerprint refreshes ~5× slower (risking 30s timeouts
+  on older APKs).
+- **Google Sheets `=FILTER` formula on `Plants` reading `AllPlants`:** Rejected because any stray
+  cell edit in `Plants` breaks the entire tab with `#REF!` (breaking both reports and device syncs),
+  column-order changes in Access would silently break hardcoded formula columns, every chunk write
+  would trigger a 1M-cell sheet recalculation, and predicted-stock writes would have to target
+  `AllPlants` and wait on formula recalculation.
 
 ## Consequences
 
-- `AllPlants` holds the complete Access catalogue (~24k rows) for reconciliation and historical
-  lookups, while `Plants` stays strictly in-stock (~1,800 rows) so existing Google Sheets reports
-  keep working with zero changes.
-- Because `Plants` stays ~1,800 rows instead of ~24k, in-stock chunk fingerprint refreshes,
-  cold-cache `plantListSync` / `getPlants` pulls (~5–6s vs ~29s on 24k rows), and predicted-stock
-  syncs stay fast, eliminating timeout risk for older APKs.
-- Unchanged Access syncs stay at baseline speed (~12–15s, 0 plant POSTs), and first launch after
-  rollout runs a one-time resumable backfill (~10m for ~24k rows).
+- `AllPlants` holds the complete Access catalogue for reconciliation and historical lookups, while
+  `Plants` stays strictly in-stock for existing Sheet reports and fast device syncs.
+- Manual edits made directly inside `AllPlants` do not appear in `Plants` until the next sync (Access
+  remains the authority).
+- First Access launch after rollout runs a one-time resumable backfill; subsequent launches and
+  "Sync now" runs upload only changed buckets.
