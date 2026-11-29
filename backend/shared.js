@@ -1546,11 +1546,12 @@ function planPlantListSync(body, state) {
     }
   }
 
+  var reqFp = String(body.plantListFingerprint == null ? '' : body.plantListFingerprint).trim();
   var cached = String(state.cachedFingerprint == null ? '' : state.cachedFingerprint).trim();
   var plants = null;
   var fingerprint = cached;
-  var useCachedPlants = !plantsMutated && cached !== '' && Array.isArray(state.cachedPlants);
-  var matchesCached = !plantsMutated && plantListFingerprintMatches(body.plantListFingerprint, cached);
+  var useCachedPlants = !plantsMutated && reqFp !== '' && cached !== '' && Array.isArray(state.cachedPlants);
+  var matchesCached = !plantsMutated && plantListFingerprintMatches(reqFp, cached);
   var recomputed = false;
 
   if (matchesCached) {

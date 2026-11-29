@@ -1636,7 +1636,7 @@ test('planPlantListSync uses cachedPlants and skips Plants read on labels-only m
   assert.strictEqual(labelsOnly.cacheFingerprint, null);
   assert.strictEqual(labelsOnly.cachePlants, null);
 
-  // Stale/omitted fingerprint with cachedPlants serves directly from cache (no plantsValues)
+  // Stale (non-blank) fingerprint with cachedPlants serves directly from cache (no plantsValues)
   const cacheHit = planPlantListSync(
     { plantListFingerprint: 'old-fp' },
     { cachedFingerprint: fp, cachedPlants: parsed },
@@ -1646,6 +1646,22 @@ test('planPlantListSync uses cachedPlants and skips Plants read on labels-only m
   assert.deepStrictEqual(cacheHit.response.plants, parsed);
   assert.strictEqual(cacheHit.stampPlantList, true);
   assert.strictEqual(cacheHit.cacheFingerprint, null);
+
+  // Omitted/blank fingerprint (manual ↻ force-refresh, ADR-0016) bypasses cachedPlants and
+  // recomputes from plantsValues so manual Sheet edits self-heal both caches
+  const editedPlants = [
+    PLANTS_HEADER,
+    ['31011', 'Acacia pycnantha', 'Tree', 'Full sun', 7, 0, 0, 0, true, false, false],
+  ];
+  const forceRefresh = planPlantListSync(
+    {},
+    { plantsValues: editedPlants, cachedFingerprint: fp, cachedPlants: parsed },
+  );
+  assert.strictEqual(forceRefresh.response.unchanged, false);
+  assert.strictEqual(forceRefresh.response.plants[0].potsInNursery, 7);
+  assert.notStrictEqual(forceRefresh.response.plantListFingerprint, fp);
+  assert.strictEqual(forceRefresh.cacheFingerprint, forceRefresh.response.plantListFingerprint);
+  assert.deepStrictEqual(forceRefresh.cachePlants, forceRefresh.response.plants);
 
   // Stock-mutating sale recomputes and returns cachePlants to warm DocumentCache
   const sale = planPlantListSync(

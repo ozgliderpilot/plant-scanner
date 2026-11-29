@@ -269,8 +269,10 @@ function handlePlantListSync_(body) {
     var hasRepots = !!(body && body.repots);
     var hasStockQueue = hasSales || hasCulls || hasRepots;
     var hasAnyQueue = hasStockQueue || hasLabels;
+    var reqFp = String((body && body.plantListFingerprint) || '').trim();
+    var hasReqFp = reqFp !== '';
     var cached = getCachedPlantListFingerprint_();
-    var fpMatches = plantListFingerprintMatches(body && body.plantListFingerprint, cached);
+    var fpMatches = plantListFingerprintMatches(reqFp, cached);
 
     if (!hasAnyQueue && fpMatches) {
       return json_({
@@ -284,8 +286,10 @@ function handlePlantListSync_(body) {
     if (hasStockQueue) {
       state.plantsValues = readDevicePlantValues_(SpreadsheetApp.getActive().getSheetByName('Plants'));
     } else if (!fpMatches) {
-      // No stock-mutating queue: try DocumentCache first before scanning the full Plants sheet.
-      var cachedPlants = getCachedDevicePlants_(cached);
+      // Only serve DocumentCache when the caller sent a non-blank (stale) fingerprint.
+      // Omitted/blank fingerprint (manual ↻ force-refresh, ADR-0016) reads Plants fresh and
+      // self-heals both the cached fingerprint and DocumentCache.
+      var cachedPlants = hasReqFp ? getCachedDevicePlants_(cached) : null;
       if (cachedPlants !== null) {
         state.cachedPlants = cachedPlants;
       } else {
@@ -407,8 +411,9 @@ function handleGetPlants_(body) {
     var denied = requireDeviceAuthorization_(body);
     if (denied) return denied;
 
+    var reqFp = String((body && body.plantListFingerprint) || '').trim();
     var cached = getCachedPlantListFingerprint_();
-    if (plantListFingerprintMatches(body && body.plantListFingerprint, cached)) {
+    if (plantListFingerprintMatches(reqFp, cached)) {
       return json_({
         ok: true,
         unchanged: true,
@@ -416,7 +421,9 @@ function handleGetPlants_(body) {
       });
     }
 
-    var cachedPlants = getCachedDevicePlants_(cached);
+    // Only serve DocumentCache when caller sent a stale fingerprint; omitted fingerprint
+    // (manual ↻ force-refresh, ADR-0016) reads Plants fresh to self-heal caches.
+    var cachedPlants = reqFp ? getCachedDevicePlants_(cached) : null;
     if (cachedPlants !== null && cached) {
       recordSync_('Plant list to device', 'Sheet → device', cachedPlants.length + ' plants', body.devicePrefix);
       return json_({

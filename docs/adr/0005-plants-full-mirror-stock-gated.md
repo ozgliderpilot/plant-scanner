@@ -10,4 +10,6 @@ Access pushes via `replacePlants`: clear and rewrite the whole Sheet `Plants` ta
 
 ## Consequences
 
-Offline lookups match current in-stock Access data after sync. Zero-stock accessions disappear from the device until stock returns; partial/delta sync is not supported.
+Offline lookups match current in-stock Access data after sync. Zero-stock accessions disappear from the device until stock returns; partial/delta sync is not supported on the device.
+
+> **Updated by [ADR-0019](./0019-chunked-all-plants-sync.md):** Access→Sheet sync now mirrors the full catalogue (all stock levels) into `Plants` in fixed 500-accession chunks (`syncPlantsChunk`), while Apps Script filters to `stock > 0` on device reads so the device cache remains a stock-gated full mirror. `replacePlants` stays in `Code.gs` for backwards compatibility during rollout.
